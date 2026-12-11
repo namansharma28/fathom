@@ -28,7 +28,9 @@ class WorkloadGenerator(threading.Thread):
             sleep_time = random.expovariate(rps)
             time.sleep(sleep_time)
 
-            # Healthy workload mix: moderate prompts, varied output lengths
+            # Healthy workload mix: moderate prompts, varied output lengths.
+            # Output lengths are kept shorter than the earlier 60-250 range so
+            # steady-state concurrency stays well under max_num_seqs=32.
             prompt_tokens = random.randint(150, 600)
-            max_output_tokens = random.randint(60, 250)
+            max_output_tokens = random.randint(60, 160)
             self.engine.submit_request(prompt_tokens, max_output_tokens)

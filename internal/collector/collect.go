@@ -68,6 +68,23 @@ func (c *PromClient) CollectWindow(ctx context.Context, keys []SignalKey, start,
 			continue
 		}
 
+		// Counters (monotonic totals) carry no per-window meaning as raw
+		// values — a counter that only ever grows makes every incident mean
+		// exceed its baseline. Convert to per-step deltas so statistics
+		// describe the rate of advancement within each window. Counter
+		// resets (process restarts) yield a 0 delta, not a negative one.
+		if sig.Counter && len(obs) >= 2 {
+			deltas := make([]Observation, 0, len(obs)-1)
+			for i := 1; i < len(obs); i++ {
+				d := obs[i].Value - obs[i-1].Value
+				if d < 0 {
+					d = 0
+				}
+				deltas = append(deltas, Observation{Timestamp: obs[i].Timestamp, Value: d})
+			}
+			obs = deltas
+		}
+
 		_ = seriesCount // aggregation across pods is a mean; per-pod grouping tracked in OPEN_QUESTIONS.md
 		out[key] = SignalSeries{
 			Key:          sig.Key,

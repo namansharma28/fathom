@@ -33,11 +33,11 @@ type Request struct {
 
 // Result is the complete investigation output (persisted to PostgreSQL).
 type Result struct {
-	Request     Request                     `json:"request"`
-	ExecutedAt  time.Time                   `json:"executed_at"`
-	Deltas      []DeltaCompare              `json:"signal_deltas"`
-	Diagnosis   Diagnosis                   `json:"diagnosis"`
-	WindowStats map[string][2]WindowStats   `json:"window_stats"` // key -> [baseline, incident]
+	Request     Request                   `json:"request"`
+	ExecutedAt  time.Time                 `json:"executed_at"`
+	Deltas      []DeltaCompare            `json:"signal_deltas"`
+	Diagnosis   Diagnosis                 `json:"diagnosis"`
+	WindowStats map[string][2]WindowStats `json:"window_stats"` // key -> [baseline, incident]
 }
 
 // Investigate runs baseline collection, incident collection, delta

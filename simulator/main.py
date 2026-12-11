@@ -22,10 +22,14 @@ from generator import WorkloadGenerator
 
 app = FastAPI(title="Fathom Inference Simulator", version="0.1.0")
 
-# Simulated engine configuration (vLLM-equivalent parameters)
+# Simulated engine configuration (vLLM-equivalent parameters).
+# Sized so the healthy steady state is genuinely healthy: queue ~0, KV cache
+# ~10-15%, no swapping. Faults then stand out against a quiet baseline.
+# Capacity math: 32 seqs * ~530 tokens avg / 16-token blocks ≈ 1060 blocks
+# in the worst full batch — 2000 blocks leaves real headroom.
 ENGINE_CONFIG = {
-    "max_num_seqs": 16,            # Max concurrent running requests
-    "total_kv_blocks": 400,        # KV cache blocks (16 tokens per block)
+    "max_num_seqs": 32,            # Max concurrent running requests
+    "total_kv_blocks": 2000,       # KV cache blocks (16 tokens per block)
     "block_size_tokens": 16,
     "max_model_len": 8192,
     "gpu_memory_utilization": 0.90,
@@ -33,7 +37,7 @@ ENGINE_CONFIG = {
 }
 
 engine = SimulatedInferenceEngine(ENGINE_CONFIG)
-workload = WorkloadGenerator(engine, base_rps=3.0)
+workload = WorkloadGenerator(engine, base_rps=1.5)
 
 
 def simulation_loop():

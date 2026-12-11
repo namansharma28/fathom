@@ -108,9 +108,9 @@ func (s *Store) ListIncidents(ctx context.Context, limit int) ([]Incident, error
 
 // InvestigationRecord pairs the stored investigation with its ID.
 type InvestigationRecord struct {
-	ID       string            `json:"id"`
-	Incident string            `json:"incident_id"`
-	Result   *engine.Result    `json:"result"`
+	ID       string         `json:"id"`
+	Incident string         `json:"incident_id"`
+	Result   *engine.Result `json:"result"`
 }
 
 // SaveInvestigation persists an investigation result atomically:

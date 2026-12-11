@@ -8,11 +8,22 @@ allocation, request preemption, and GPU utilization counters.
 All values generated here are SIMULATED telemetry, clearly labeled as such.
 """
 
+import math
 import random
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
-from typing import Dict, List
+from typing import Deque, Dict, List
+
+# Simulation tick resolution in seconds. Must match the sleep interval of
+# the background loop in main.py — decode progress assumes this much
+# simulated time elapses per tick.
+TICK_SECONDS = 0.05
+
+# KV cache thresholds (fraction of blocks in use).
+SWAP_IN_THRESHOLD = 0.92   # swapped-out requests return only below this
+PREEMPT_THRESHOLD = 0.96   # running requests are preempted above this
 
 
 @dataclass
@@ -29,6 +40,8 @@ class SimulatedRequest:
     finished_at: float = 0.0
     ttft_seconds: float = 0.0
     preempted: bool = False
+    itl_accum: float = 0.0
+    long_context: bool = False
 
 
 class SimulatedInferenceEngine:
@@ -40,9 +53,11 @@ class SimulatedInferenceEngine:
                -> decoding (token-by-token, memory-bound)
                -> done
 
-    KV cache: fixed number of blocks; each request consumes blocks
-    proportional to total tokens (prompt + generated). When cache is
-    full, requests get preempted (re-queued), matching vLLM behavior.
+    KV cache: fixed number of blocks; each running request consumes blocks
+    proportional to total tokens (prompt + generated). When cache is over
+    capacity, the newest running request is preempted (its KV blocks are
+    offloaded) and it waits in the swap queue until headroom returns,
+    matching vLLM preemption/recompute behavior.
     """
 
     def __init__(self, config: Dict):
@@ -51,9 +66,9 @@ class SimulatedInferenceEngine:
 
         # Engine capacity configuration (vLLM-equivalent parameters)
         self.max_num_seqs = config.get("max_num_seqs", 16)
-        self.total_kv_blocks = config.get("total_kv_blocks", 400)
+        self.total_kv_blocks = config.get("total_kv_blocks", 2000)
         self.block_size_tokens = config.get("block_size_tokens", 16)
-        self.max_model_len = config.get("max_model_len", 4096)
+        self.max_model_len = config.get("max_model_len", 8192)
         self.gpu_memory_utilization = config.get("gpu_memory_utilization", 0.90)
 
         # Engine version marker for Scenario C (config regression)
@@ -68,23 +83,67 @@ class SimulatedInferenceEngine:
         self.completed: List[SimulatedRequest] = []
         self.total_preemptions = 0
 
-        # Rolling telemetry history (last N seconds of observations)
+        # True arrival timestamps (requests/s over a rolling window).
+        self.submit_times: Deque[float] = deque()
+
+        # Optional sustained-arrival phase from a queue_spike fault
+        self.sustained_arrivals: Dict | None = None
+
+        # Optional sustained long-context workload phase (kv_exhaustion):
+        # submits long-context requests at interval until this deadline.
+        self.long_context_until: float = 0.0
+        self.long_context_rps: float = 0.0
+        self._next_long_context_at: float = 0.0
+
+        # Rolling telemetry history (last N ticks of observations)
         self.history: List[Dict] = []
-        self.history_max = 600  # ~10 min at 1s resolution
+        self.history_max = 600
+
+    # ------------------------------------------------------------------
+    # KV cache accounting (running requests occupy blocks; swapped
+    # requests have been offloaded and occupy none)
+    # ------------------------------------------------------------------
+    def _blocks_for(self, req: SimulatedRequest) -> int:
+        tokens = req.prompt_tokens + req.generated_tokens
+        return -(-tokens // self.block_size_tokens)  # ceil division
+
+    def _running_blocks(self) -> int:
+        return sum(self._blocks_for(r) for r in self.running)
+
+    def _cache_usage(self) -> float:
+        return min(1.0, self._running_blocks() / self.total_kv_blocks)
 
     # ------------------------------------------------------------------
     # Request admission
     # ------------------------------------------------------------------
     def submit_request(self, prompt_tokens: int, max_output_tokens: int) -> int:
         with self.lock:
-            req = SimulatedRequest(
-                request_id=self.next_request_id,
-                prompt_tokens=prompt_tokens,
-                max_output_tokens=max_output_tokens,
-            )
-            self.next_request_id += 1
-            self.waiting.append(req)
+            req = self._record_arrival(prompt_tokens, max_output_tokens)
             return req.request_id
+
+    def _record_arrival(
+        self,
+        prompt_tokens: int,
+        max_output_tokens: int,
+        long_context: bool = False,
+    ) -> SimulatedRequest:
+        """Create and enqueue a request, counting it as an arrival."""
+        req = SimulatedRequest(
+            request_id=self.next_request_id,
+            prompt_tokens=prompt_tokens,
+            max_output_tokens=max_output_tokens,
+            long_context=long_context,
+        )
+        self.next_request_id += 1
+        self.waiting.append(req)
+        now = time.time()
+        self.submit_times.append(now)
+        self._prune_submits(now)
+        return req
+
+    def _prune_submits(self, now: float):
+        while self.submit_times and self.submit_times[0] < now - 120:
+            self.submit_times.popleft()
 
     # ------------------------------------------------------------------
     # Fault injection controls
@@ -94,119 +153,179 @@ class SimulatedInferenceEngine:
             fault_type = fault.get("type")
 
             if fault_type == "queue_spike":
-                # Scenario A: surge of concurrent requests saturating max_num_seqs
+                # Scenario A: surge of concurrent requests saturating admission.
+                # One-shot burst + optional sustained elevated-arrival phase so
+                # backlog persists across an investigation window (a lone burst
+                # is absorbed quickly and window-mean statistics would miss it).
                 surge = fault.get("surge_requests", 60)
                 for _ in range(surge):
-                    req = SimulatedRequest(
-                        request_id=self.next_request_id,
-                        prompt_tokens=random.randint(180, 400),
-                        max_output_tokens=random.randint(80, 200),
+                    self._record_arrival(
+                        random.randint(180, 400),
+                        random.randint(80, 200),
                     )
-                    self.next_request_id += 1
-                    self.waiting.append(req)
+                if fault.get("sustain_rps"):
+                    self.sustained_arrivals = {
+                        "rps": float(fault["sustain_rps"]),
+                        "until": time.time() + float(fault.get("sustain_seconds", 120)),
+                    }
 
             elif fault_type == "prompt_burst":
                 # Alternative explanation test: large prompts, normal concurrency
                 burst = fault.get("count", 8)
                 for _ in range(burst):
-                    req = SimulatedRequest(
-                        request_id=self.next_request_id,
-                        prompt_tokens=random.randint(6000, 9000),
-                        max_output_tokens=random.randint(64, 128),
+                    self._record_arrival(
+                        random.randint(6000, 9000),
+                        random.randint(64, 128),
                     )
-                    self.next_request_id += 1
-                    self.waiting.append(req)
 
             elif fault_type == "kv_exhaustion":
-                # Scenario B: long-context workload pressure on KV cache
+                # Scenario B: long-context workload pressure on KV cache.
+                # One-shot batch + sustained long-context arrival phase so the
+                # cache stays saturated across an investigation window (a lone
+                # batch finishes and cache usage dilutes to nothing).
                 count = fault.get("long_context_requests", 14)
                 for _ in range(count):
-                    req = SimulatedRequest(
-                        request_id=self.next_request_id,
-                        prompt_tokens=random.randint(3000, 5000),
-                        max_output_tokens=random.randint(400, 700),
+                    self._record_arrival(
+                        random.randint(3000, 5000),
+                        random.randint(400, 700),
+                        long_context=True,
                     )
-                    self.next_request_id += 1
-                    self.waiting.append(req)
+                if fault.get("sustain_seconds", 120) > 0:
+                    self.long_context_until = time.time() + float(
+                        fault.get("sustain_seconds", 120)
+                    )
+                    self.long_context_rps = float(fault.get("sustain_rps", 0.5))
+                    self._next_long_context_at = time.time()
 
             elif fault_type == "config_regression":
-                # Scenario C: deployment halves concurrency + slows decode
-                self.max_num_seqs_effective = max(2, self.max_num_seqs // 2)
+                # Scenario C: a bad deploy slashes the concurrency limit far
+                # below demand (equivalent to shipping max_num_seqs=2). Must
+                # actually bind: baseline concurrency at 1.5 rps is ~4, so
+                # cutting to 2 forces queueing + reduced admission.
+                self.max_num_seqs_effective = max(2, self.max_num_seqs // 16)
                 self.engine_version = "v0.4.3-regressed"
 
             elif fault_type == "reset":
+                # Clear all active faults and restore factory state so each
+                # test scenario starts from an identical healthy baseline.
                 self.max_num_seqs_effective = self.max_num_seqs
-                self.engine_version = "v0.4.2"
-                self.waiting.clear()
-                self.running.clear()
-                self.swapped.clear()
+                self.engine_version = self.config.get("engine_version", "v0.4.2")
+                self.sustained_arrivals = None
+                self.long_context_until = 0.0
+                self.long_context_rps = 0.0
+                self._next_long_context_at = 0.0
+                self.waiting = []
+                self.running = []
+                self.swapped = []
+                self.submit_times.clear()
 
     # ------------------------------------------------------------------
-    # Simulation tick (called ~1x per second by the background loop)
+    # Simulation tick (called every TICK_SECONDS by the background loop)
     # ------------------------------------------------------------------
     def tick(self):
         with self.lock:
             now = time.time()
-            block_size = self.block_size_tokens
 
-            # ---- 1. Admission: waiting -> running (respect max_num_seqs) ----
-            while self.waiting and len(self.running) + len(self.swapped) < self.max_num_seqs_effective:
+            # ---- 0. Sustained surge arrivals (queue_spike follow-through) ----
+            if self.sustained_arrivals and now < self.sustained_arrivals["until"]:
+                # Per-tick Poisson arrivals (Knuth's algorithm; lambda is
+                # small — rps * 0.05 — so the loop is cheap).
+                expected = self.sustained_arrivals["rps"] * TICK_SECONDS
+                L = math.exp(-expected)
+                k, p = 0, 1.0
+                while True:
+                    k += 1
+                    p *= random.random()
+                    if p <= L:
+                        break
+                for _ in range(k - 1):
+                    self._record_arrival(
+                        random.randint(180, 400),
+                        random.randint(80, 200),
+                    )
+            elif self.sustained_arrivals and now >= self.sustained_arrivals["until"]:
+                self.sustained_arrivals = None
+
+            # ---- 0.5 Sustained long-context arrivals (kv_exhaustion
+            #      follow-through): steady drip of long-context requests so
+            #      KV cache stays saturated across an investigation window.
+            if now < self.long_context_until:
+                if now >= self._next_long_context_at:
+                    self._record_arrival(
+                        random.randint(3000, 5000),
+                        random.randint(400, 700),
+                        long_context=True,
+                    )
+                    self._next_long_context_at = now + 1.0 / self.long_context_rps
+            elif self.long_context_until:
+                self.long_context_until = 0.0
+
+            while self.swapped:
+                candidate = self.swapped[0]
+                projected = self._running_blocks() + self._blocks_for(candidate)
+                if projected / self.total_kv_blocks >= SWAP_IN_THRESHOLD:
+                    break
+                self.swapped.pop(0)
+                # A preempted pre-decode request re-enters prefill (its KV
+                # blocks were discarded); a decoding request resumes decode.
+                candidate.state = (
+                    "prefill" if candidate.first_token_at == 0.0 else "decoding"
+                )
+                if candidate.state == "prefill":
+                    candidate.prefill_started_at = now
+                self.running.append(candidate)
+
+            # ---- 2. Admission: waiting -> running (respect max_num_seqs) ----
+            while self.waiting and len(self.running) < self.max_num_seqs_effective:
                 req = self.waiting.pop(0)
                 req.state = "prefill"
                 req.prefill_started_at = now
                 self.running.append(req)
 
-            # ---- 2. Swap-in preempted requests if capacity allows ----
-            while self.swapped and len(self.running) < self.max_num_seqs_effective:
-                req = self.swapped.pop(0)
-                req.state = "decoding"
-                self.running.append(req)
+            # ---- 3. Preempt newest decoding request when cache over capacity ----
+            # (vLLM preempts the most recently scheduled request; prefill-stage
+            # requests are never preempted mid-prefill)
+            if self._cache_usage() > PREEMPT_THRESHOLD:
+                victim_idx = next(
+                    (i for i in range(len(self.running) - 1, -1, -1)
+                     if self.running[i].state == "decoding"),
+                    -1,
+                )
+                if victim_idx >= 0:
+                    victim = self.running.pop(victim_idx)
+                    victim.preempted = True
+                    self.total_preemptions += 1
+                    self.swapped.append(victim)
 
-            # ---- 3. Compute KV cache usage of running+swapped requests ----
-            total_tokens_cached = 0
-            for req in self.running + self.swapped:
-                total_tokens_cached += req.prompt_tokens + req.generated_tokens
-            used_blocks = -(-total_tokens_cached // block_size)  # ceil div
-            cache_usage = min(1.0, used_blocks / self.total_kv_blocks)
-
-            # ---- 4. Preempt / swap-out when KV cache is over capacity ----
-            if cache_usage > 0.95 and self.swapped:
-                # Cache pressure: force preemption of a swapped-in request
-                victim = self.running.pop()
-                victim.state = "queued"
-                victim.preempted = True
-                self.total_preemptions += 1
-                self.swapped.append(victim)
-            elif cache_usage > 0.98 and self.running:
-                victim = self.running.pop()
-                victim.state = "queued"
-                victim.preempted = True
-                self.total_preemptions += 1
-                self.swapped.append(victim)
-
-            # ---- 5. Progress each running request ----
+            # ---- 4. Progress each running request ----
             arrival_count = len(self.running)
             for req in list(self.running):
                 if req.state == "prefill":
                     # Prefill: compute-bound. Duration scales with prompt size
                     # and degrades slightly with batch contention.
-                    prefill_base = 0.004 * req.prompt_tokens  # 4ms per 1000 tokens
-                    contention = 1.0 + 0.05 * max(0, arrival_count - 8)
-                    if (now - req.prefill_started_at) >= prefill_base * contention / 1000.0:
+                    prefill_seconds = (
+                        0.004 * req.prompt_tokens
+                        * (1.0 + 0.05 * max(0, arrival_count - 8))
+                        / 1000.0
+                    )
+                    if (now - req.prefill_started_at) >= prefill_seconds:
                         req.state = "decoding"
                         req.first_token_at = now
                         req.ttft_seconds = now - req.queued_at
                 elif req.state == "decoding":
                     # Decode: memory-bandwidth bound. ITL degrades with batch
-                    # size (compute contention) and cache pressure.
-                    itl_base = 0.022  # 22ms per token healthy
-                    batch_penalty = 1.0 + 0.012 * max(0, arrival_count - 8)
+                    # size (compute contention); preempted requests pay a
+                    # recompute penalty.
+                    batch_penalty = 1.0 + 0.009 * max(0, arrival_count - 8)
                     if req.preempted:
                         batch_penalty *= 1.8
-                    # Tick progress: fractional token accumulation
-                    req._itl_accum = getattr(req, "_itl_accum", 0.0) + (itl_base * batch_penalty)
-                    while req._itl_accum >= 0.05:  # tick resolution 50ms
-                        req._itl_accum -= 0.05
+                    itl = 0.022 * batch_penalty
+
+                    # TICK_SECONDS of simulated decode time elapses per tick;
+                    # a token is emitted for each full ITL that fits.
+                    req._itl_accum = getattr(req, "_itl_accum", 0.0) + TICK_SECONDS
+                    while req._itl_accum >= itl:
+                        req._itl_accum -= itl
                         req.generated_tokens += 1
 
                     if req.generated_tokens >= req.max_output_tokens:
@@ -218,10 +337,9 @@ class SimulatedInferenceEngine:
                         if len(self.completed) > 500:
                             self.completed.pop(0)
 
-            # ---- 6. Record telemetry snapshot ----
+            # ---- 5. Record telemetry snapshot ----
             running_reqs = [r for r in self.running if r.state in ("prefill", "decoding")]
-            waiting_count = len(self.waiting)
-            swapped_count = len(self.swapped)
+            cache_usage = self._cache_usage()
 
             ttfts = [r.ttft_seconds for r in self.completed if r.ttft_seconds > 0]
             ttft_p95 = sorted(ttfts)[int(0.95 * len(ttfts))] if ttfts else 0.0
@@ -237,18 +355,16 @@ class SimulatedInferenceEngine:
             prompt_tokens_list = [r.prompt_tokens for r in self.completed[-100:]]
             avg_prompt_tokens = sum(prompt_tokens_list) / len(prompt_tokens_list) if prompt_tokens_list else 0
 
-            arrival_rate = 0.0
-            if len(self.completed) > 1:
-                first_ts = min(r.queued_at for r in self.completed)
-                last_ts = max(r.queued_at for r in self.completed)
-                if last_ts > first_ts:
-                    arrival_rate = len(self.completed) / (last_ts - first_ts)
+            # True request arrival rate over the last 60 seconds
+            self._prune_submits(now)
+            cutoff = now - 60
+            arrival_rate = (sum(1 for t in self.submit_times if t >= cutoff) / 60.0)
 
             snapshot = {
                 "ts": now,
-                "num_requests_waiting": waiting_count,
+                "num_requests_waiting": len(self.waiting),
                 "num_requests_running": len(running_reqs),
-                "num_requests_swapped": swapped_count,
+                "num_requests_swapped": len(self.swapped),
                 "gpu_cache_usage_perc": cache_usage,
                 "num_preemptions_total": self.total_preemptions,
                 "ttft_p95_seconds": ttft_p95,

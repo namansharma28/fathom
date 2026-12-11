@@ -26,11 +26,11 @@ const (
 
 // Signal describes a single telemetry signal: its PromQL query and units.
 type Signal struct {
-	Key       SignalKey
-	PromQL    string
-	Unit      string
-	Friendly  string // human-readable name for evidence reports
-	Counter   bool   // true if the metric is a monotonic counter (use rate/increase)
+	Key      SignalKey
+	PromQL   string
+	Unit     string
+	Friendly string // human-readable name for evidence reports
+	Counter  bool   // true if the metric is a monotonic counter (use rate/increase)
 }
 
 // signals defines the full catalogue of queried telemetry signals.

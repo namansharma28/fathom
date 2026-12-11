@@ -85,6 +85,8 @@ func (c *PromClient) QueryRange(ctx context.Context, query string, start, end ti
 }
 
 // Query executes an instant PromQL query (e.g. to check liveness or current value).
+// Prometheus returns vectors, scalars, or strings depending on the expression;
+// only vector results are converted to Series, other result types yield no samples.
 func (c *PromClient) Query(ctx context.Context, query string, at time.Time) ([]Series, error) {
 	u, err := url.Parse(c.baseURL + "/api/v1/query")
 	if err != nil {
@@ -107,14 +109,32 @@ func (c *PromClient) Query(ctx context.Context, query string, at time.Time) ([]S
 	}
 	defer resp.Body.Close()
 
-	var parsed queryRangeResponse
+	// Instant queries return a polymorphic result (vector/scalar/string),
+	// so decode the envelope first and the result payload conditionally.
+	var parsed struct {
+		Status string `json:"status"`
+		Data   struct {
+			ResultType string          `json:"resultType"`
+			Result     json.RawMessage `json:"result"`
+		} `json:"data"`
+		ErrorType string `json:"errorType,omitempty"`
+		Error     string `json:"error,omitempty"`
+	}
 	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
 		return nil, fmt.Errorf("decode prometheus response: %w", err)
 	}
 	if parsed.Status != "success" {
 		return nil, fmt.Errorf("prometheus query error: %s (%s)", parsed.Error, parsed.ErrorType)
 	}
-	return parsed.Data.Result, nil
+
+	if parsed.Data.ResultType != "vector" {
+		return nil, nil // scalar/string results carry no per-series samples
+	}
+	var series []Series
+	if err := json.Unmarshal(parsed.Data.Result, &series); err != nil {
+		return nil, fmt.Errorf("decode prometheus vector result: %w", err)
+	}
+	return series, nil
 }
 
 // Ping verifies that Prometheus is reachable.

@@ -1,13 +1,14 @@
 // Package api exposes Fathom's HTTP API (Gin).
 //
 // Endpoints:
-//   GET  /healthz                          – liveness + dependency check
-//   POST /api/v1/investigations            – run an investigation over a window
-//   GET  /api/v1/investigations            – list stored investigations
-//   GET  /api/v1/investigations/:id        – fetch one investigation + evidence
-//   POST /api/v1/incidents                 – record an incident
-//   GET  /api/v1/incidents                 – list incidents
-//   GET  /api/v1/signals                   – catalogue of collected telemetry signals
+//
+//	GET  /healthz                          – liveness + dependency check
+//	POST /api/v1/investigations            – run an investigation over a window
+//	GET  /api/v1/investigations            – list stored investigations
+//	GET  /api/v1/investigations/:id        – fetch one investigation + evidence
+//	POST /api/v1/incidents                 – record an incident
+//	GET  /api/v1/incidents                 – list incidents
+//	GET  /api/v1/signals                   – catalogue of collected telemetry signals
 package api
 
 import (
@@ -128,7 +129,7 @@ func (s *Server) handleRunInvestigation(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"id":       invID,
+		"id":              invID,
 		"investigated_at": result.ExecutedAt,
 		"window": gin.H{
 			"service_name": result.Request.ServiceName,

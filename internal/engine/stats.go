@@ -87,16 +87,16 @@ func percentile(sorted []float64, p float64) float64 {
 
 // DeltaCompare compares baseline vs incident statistics for one signal.
 type DeltaCompare struct {
-	Key            collector.SignalKey `json:"key"`
-	Friendly       string              `json:"friendly_name"`
-	Unit           string              `json:"unit"`
-	BaselineMean   float64             `json:"baseline_mean"`
-	IncidentMean   float64             `json:"incident_mean"`
-	BaselineP95    float64             `json:"baseline_p95"`
-	IncidentP95    float64             `json:"incident_p95"`
-	PctChangeMean  float64             `json:"pct_change_mean"`
-	PctChangeP95   float64             `json:"pct_change_p95"`
-	ZScore         float64             `json:"z_score"` // incident mean deviation vs baseline distribution
+	Key           collector.SignalKey `json:"key"`
+	Friendly      string              `json:"friendly_name"`
+	Unit          string              `json:"unit"`
+	BaselineMean  float64             `json:"baseline_mean"`
+	IncidentMean  float64             `json:"incident_mean"`
+	BaselineP95   float64             `json:"baseline_p95"`
+	IncidentP95   float64             `json:"incident_p95"`
+	PctChangeMean float64             `json:"pct_change_mean"`
+	PctChangeP95  float64             `json:"pct_change_p95"`
+	ZScore        float64             `json:"z_score"` // incident mean deviation vs baseline distribution
 }
 
 // CompareWindows computes deltas between baseline and incident statistics.
@@ -113,12 +113,22 @@ func CompareWindows(baseline, incident WindowStats) DeltaCompare {
 
 	if baseline.Mean > 0 {
 		cmp.PctChangeMean = ((incident.Mean - baseline.Mean) / baseline.Mean) * 100.0
+	} else if incident.Mean > 0 {
+		// Constant-zero baseline jumping to a nonzero incident mean: percentage
+		// is mathematically undefined, but the jump is unambiguous. Use a
+		// sentinel so evaluator gates (pct > threshold) fire.
+		cmp.PctChangeMean = 100.0
 	}
 	if baseline.P95 > 0 {
 		cmp.PctChangeP95 = ((incident.P95 - baseline.P95) / baseline.P95) * 100.0
+	} else if incident.P95 > 0 {
+		cmp.PctChangeP95 = 100.0
 	}
 
 	// Z-score: how many baseline standard deviations the incident mean sits at.
+	// Absolute-jump fallback: pct change is 0 when baseline.Mean == 0, and z
+	// is 0 when baseline.StdDev == 0 — a constant-zero baseline jumping to a
+	// large incident mean would otherwise pass both gates undetected.
 	if baseline.StdDev > 1e-9 {
 		cmp.ZScore = (incident.Mean - baseline.Mean) / baseline.StdDev
 	}

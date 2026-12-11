@@ -103,6 +103,7 @@ func (e *HypothesisEvaluator) evalQueueSaturation(deltas map[collector.SignalKey
 	queueDelta, queueOK := deltas[collector.SignalQueueDepth]
 	ttftDelta, ttftOK := deltas[collector.SignalTTFTP95]
 	tpotDelta, tpotOK := deltas[collector.SignalTPOTP95]
+	runningDelta, runningOK := deltas[collector.SignalRunningReqs]
 
 	if !queueOK || !ttftOK {
 		return h
@@ -152,7 +153,25 @@ func (e *HypothesisEvaluator) evalQueueSaturation(deltas map[collector.SignalKey
 		})
 	}
 
-	h.Confidence = minF(score, 0.95)
+	// Capacity-cut refutation: a serving-config regression (Scenario C) also
+	// grows the queue and degrades TTFT — but with reduced admission
+	// concurrency, running requests fall *below* baseline while demand-side
+	// saturation keeps running at or above baseline. Penalize accordingly.
+	if runningOK && runningDelta.IncidentMean < runningDelta.BaselineMean*0.8 {
+		score -= 0.40
+		h.Findings = append(h.Findings, Finding{
+			MetricName:   "vllm:num_requests_running",
+			FriendlyName: runningDelta.Friendly,
+			Observation: fmt.Sprintf("Running requests fell from %.1f to %.1f — concurrency was reduced, pointing at a capacity/config change rather than demand saturation.",
+				runningDelta.BaselineMean, runningDelta.IncidentMean),
+			Baseline:  runningDelta.BaselineMean,
+			Incident:  runningDelta.IncidentMean,
+			Unit:      runningDelta.Unit,
+			Relevance: Refutes,
+		})
+	}
+
+	h.Confidence = maxF(minF(score, 0.95), 0.0)
 	return h
 }
 
@@ -169,12 +188,17 @@ func (e *HypothesisEvaluator) evalKVCacheExhaustion(deltas map[collector.SignalK
 
 	score := 0.0
 
-	if cacheOK && cacheDelta.IncidentMean > 0.90 {
+	// Cache pressure is physically meaningful when the cache *reaches*
+	// capacity, even if the window mean is diluted by preemption cycles
+	// (each preemption releases a large block allocation, so the mean
+	// oscillates below the preempt threshold while P95 pegs at it).
+	cacheSaturated := cacheOK && (cacheDelta.IncidentMean > 0.90 || cacheDelta.IncidentP95 > 0.95)
+	if cacheSaturated {
 		score += 0.30
 		h.Findings = append(h.Findings, Finding{
 			MetricName:   "vllm:gpu_cache_usage_perc",
 			FriendlyName: cacheDelta.Friendly,
-			Observation:  fmt.Sprintf("KV cache usage averaged %.1f%% during incident (baseline %.1f%%) — near capacity.", cacheDelta.IncidentMean*100, cacheDelta.BaselineMean*100),
+			Observation:  fmt.Sprintf("KV cache pressure: mean %.1f%%, P95 %.1f%% during incident (baseline mean %.1f%%) — cache reaching capacity.", cacheDelta.IncidentMean*100, cacheDelta.IncidentP95*100, cacheDelta.BaselineMean*100),
 			Baseline:     cacheDelta.BaselineMean,
 			Incident:     cacheDelta.IncidentMean,
 			Unit:         cacheDelta.Unit,
@@ -208,12 +232,14 @@ func (e *HypothesisEvaluator) evalKVCacheExhaustion(deltas map[collector.SignalK
 		})
 	}
 
-	if preemptOK && preemptDelta.IncidentMean > preemptDelta.BaselineMean {
+	// Preemption signal was converted to per-step deltas at collection, so
+	// IncidentMean > 0 means preemptions actually occurred during the window.
+	if preemptOK && preemptDelta.IncidentMean > 0 {
 		score += 0.15
 		h.Findings = append(h.Findings, Finding{
 			MetricName:   "vllm:num_preemptions_total",
 			FriendlyName: preemptDelta.Friendly,
-			Observation:  fmt.Sprintf("Preemption counter advanced during incident window (mean %.2f vs baseline %.2f).", preemptDelta.IncidentMean, preemptDelta.BaselineMean),
+			Observation:  fmt.Sprintf("Preemptions occurred during the incident window (avg %.2f per step; baseline avg %.2f).", preemptDelta.IncidentMean, preemptDelta.BaselineMean),
 			Baseline:     preemptDelta.BaselineMean,
 			Incident:     preemptDelta.IncidentMean,
 			Unit:         preemptDelta.Unit,
@@ -445,6 +471,13 @@ func absF(v float64) float64 {
 
 func minF(a, b float64) float64 {
 	if a < b {
+		return a
+	}
+	return b
+}
+
+func maxF(a, b float64) float64 {
+	if a > b {
 		return a
 	}
 	return b

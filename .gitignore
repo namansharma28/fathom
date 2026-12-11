@@ -46,3 +46,4 @@ prometheus-data/
 Thumbs.db
 .vscode/
 .idea/
+e2e-scenario-*.json
