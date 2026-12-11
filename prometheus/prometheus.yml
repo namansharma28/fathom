@@ -1,0 +1,11 @@
+global:
+  scrape_interval: 2s
+  evaluation_interval: 2s
+
+scrape_configs:
+  - job_name: 'vllm-simulator'
+    static_configs:
+      - targets: ['simulator:8000']
+        labels:
+          model: 'llama-3-70b'
+          service: 'vllm-inference'

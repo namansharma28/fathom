@@ -1,0 +1,66 @@
+version: '3.8'
+
+services:
+  # Prometheus Time-Series Metrics Database
+  prometheus:
+    image: prom/prometheus:v2.53.1
+    container_name: fathom-prometheus
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.enable-lifecycle'
+
+  # PostgreSQL Relational Store for Incidents & Evidence
+  postgres:
+    image: postgres:16-alpine
+    container_name: fathom-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: fathom
+      POSTGRES_PASSWORD: fathom_dev_password
+      POSTGRES_DB: fathom_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro
+      - postgres-data:/var/lib/postgresql/data
+
+  # Python Inference & Fault Simulator
+  simulator:
+    build:
+      context: ./simulator
+      dockerfile: Dockerfile
+    container_name: fathom-simulator
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      - PORT=8000
+    depends_on:
+      - prometheus
+
+  # Fathom Go Control Plane
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: fathom-backend
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      - PORT=8080
+      - PROMETHEUS_URL=http://prometheus:9090
+      - DATABASE_URL=postgres://fathom:fathom_dev_password@postgres:5432/fathom_db?sslmode=disable
+    depends_on:
+      - prometheus
+      - postgres
+      - simulator
+
+volumes:
+  postgres-data:
