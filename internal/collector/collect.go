@@ -4,6 +4,8 @@ package collector
 import (
 	"context"
 	"fmt"
+	"math"
+	"sort"
 	"strconv"
 	"time"
 )
@@ -28,64 +30,17 @@ func (c *PromClient) CollectWindow(ctx context.Context, keys []SignalKey, start,
 			continue // signal absent from this Prometheus; skip silently
 		}
 
-		// Aggregate across all labelled series (usually one per engine pod).
-		// For counters take the last value (monotonic); for gauges average
-		// the per-step values across series.
-		obs := make([]Observation, 0, len(seriesList[0].Values))
-		seriesCount := len(seriesList)
-
-		for i := range seriesList[0].Values {
-			tsFloat, ok := seriesList[0].Values[i][0].(float64)
-			if !ok {
-				continue
-			}
-			ts := time.Unix(int64(tsFloat), 0)
-
-			var sum float64
-			var valid int
-			for _, s := range seriesList {
-				if i >= len(s.Values) {
-					continue
-				}
-				valStr, ok := s.Values[i][1].(string)
-				if !ok {
-					continue
-				}
-				v, err := strconv.ParseFloat(valStr, 64)
-				if err != nil {
-					continue
-				}
-				sum += v
-				valid++
-			}
-			if valid == 0 {
-				continue
-			}
-			obs = append(obs, Observation{Timestamp: ts, Value: sum / float64(valid)})
+		var obs []Observation
+		if sig.Counter {
+			obs = processCounterSeries(seriesList)
+		} else {
+			obs = processGaugeSeries(seriesList)
 		}
 
 		if len(obs) == 0 {
 			continue
 		}
 
-		// Counters (monotonic totals) carry no per-window meaning as raw
-		// values — a counter that only ever grows makes every incident mean
-		// exceed its baseline. Convert to per-step deltas so statistics
-		// describe the rate of advancement within each window. Counter
-		// resets (process restarts) yield a 0 delta, not a negative one.
-		if sig.Counter && len(obs) >= 2 {
-			deltas := make([]Observation, 0, len(obs)-1)
-			for i := 1; i < len(obs); i++ {
-				d := obs[i].Value - obs[i-1].Value
-				if d < 0 {
-					d = 0
-				}
-				deltas = append(deltas, Observation{Timestamp: obs[i].Timestamp, Value: d})
-			}
-			obs = deltas
-		}
-
-		_ = seriesCount // aggregation across pods is a mean; per-pod grouping tracked in OPEN_QUESTIONS.md
 		out[key] = SignalSeries{
 			Key:          sig.Key,
 			FriendlyName: sig.Friendly,
@@ -98,4 +53,159 @@ func (c *PromClient) CollectWindow(ctx context.Context, keys []SignalKey, start,
 		return nil, fmt.Errorf("no telemetry signals found in window %s..%s", start.Format(time.RFC3339), end.Format(time.RFC3339))
 	}
 	return out, nil
+}
+
+// processCounterSeries processes monotonic counter series from multiple labelled
+// streams (e.g. multiple pod replicas). For each stream, per-step deltas are
+// calculated independently with reset protection. A newly appearing series'
+// initial value is treated as a baseline (delta 0), preventing its lifetime
+// accumulated total from manifesting as a false incident spike. Per-step deltas
+// are summed across all active streams for each timestamp.
+func processCounterSeries(seriesList []Series) []Observation {
+	if len(seriesList) == 0 {
+		return nil
+	}
+
+	tsDeltas := make(map[int64]float64)
+
+	for _, s := range seriesList {
+		if len(s.Values) < 2 {
+			continue // a single sample gives no rate or delta over time
+		}
+
+		var prevVal float64
+		hasPrev := false
+		prevTs := int64(-1)
+
+		for _, valPair := range s.Values {
+			tsFloat, ok := valPair[0].(float64)
+			if !ok {
+				continue
+			}
+			tsSec := int64(tsFloat)
+
+			// Guard against duplicate timestamps within one series (Prometheus
+			// should never emit these, but double-counted deltas or a phantom
+			// reset would otherwise corrupt per-step aggregation).
+			if tsSec == prevTs {
+				continue
+			}
+
+			valStr, ok := valPair[1].(string)
+			if !ok {
+				continue
+			}
+			currVal, err := strconv.ParseFloat(valStr, 64)
+			if err != nil || math.IsNaN(currVal) || math.IsInf(currVal, 0) {
+				continue
+			}
+
+			if !hasPrev {
+				// First sample of this series in the window:
+				// Do not emit currVal as a delta! Treat as initial baseline for this series.
+				prevVal = currVal
+				hasPrev = true
+				continue
+			}
+
+			delta := currVal - prevVal
+			if delta < 0 {
+				// Counter reset (e.g. process restart)
+				if currVal >= 0 {
+					delta = currVal
+				} else {
+					delta = 0
+				}
+			}
+
+			tsDeltas[tsSec] += delta
+			prevVal = currVal
+			prevTs = tsSec
+		}
+	}
+
+	if len(tsDeltas) == 0 {
+		return nil
+	}
+
+	timestamps := make([]int64, 0, len(tsDeltas))
+	for ts := range tsDeltas {
+		timestamps = append(timestamps, ts)
+	}
+	sort.Slice(timestamps, func(i, j int) bool { return timestamps[i] < timestamps[j] })
+
+	obs := make([]Observation, 0, len(timestamps))
+	for _, ts := range timestamps {
+		obs = append(obs, Observation{
+			Timestamp: time.Unix(ts, 0).UTC(),
+			Value:     tsDeltas[ts],
+		})
+	}
+	return obs
+}
+
+// processGaugeSeries averages gauge values across active series at each timestamp.
+//
+// Limitations: Averaging pre-aggregated gauge metrics across pods approximates
+// cluster state; extreme outlier pods may be diluted in cluster averages.
+func processGaugeSeries(seriesList []Series) []Observation {
+	if len(seriesList) == 0 {
+		return nil
+	}
+
+	type gaugeAcc struct {
+		sum   float64
+		count int
+	}
+	tsMap := make(map[int64]*gaugeAcc)
+
+	for _, s := range seriesList {
+		for _, valPair := range s.Values {
+			tsFloat, ok := valPair[0].(float64)
+			if !ok {
+				continue
+			}
+			tsSec := int64(tsFloat)
+
+			valStr, ok := valPair[1].(string)
+			if !ok {
+				continue
+			}
+			// Reject NaN/Inf samples (parseable by strconv but never valid
+			// telemetry): one poisoned sample would otherwise make the whole
+			// timestamp average NaN and break downstream JSON marshalling.
+			v, err := strconv.ParseFloat(valStr, 64)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+				continue
+			}
+
+			acc, ok := tsMap[tsSec]
+			if !ok {
+				acc = &gaugeAcc{}
+				tsMap[tsSec] = acc
+			}
+			acc.sum += v
+			acc.count++
+		}
+	}
+
+	if len(tsMap) == 0 {
+		return nil
+	}
+
+	timestamps := make([]int64, 0, len(tsMap))
+	for ts := range tsMap {
+		timestamps = append(timestamps, ts)
+	}
+	sort.Slice(timestamps, func(i, j int) bool { return timestamps[i] < timestamps[j] })
+
+	obs := make([]Observation, 0, len(timestamps))
+	for _, ts := range timestamps {
+		acc := tsMap[ts]
+		obs = append(obs, Observation{
+			Timestamp: time.Unix(ts, 0).UTC(),
+			Value:     acc.sum / float64(acc.count),
+		})
+	}
+	return obs
 }

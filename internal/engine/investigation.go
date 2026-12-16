@@ -68,36 +68,90 @@ func (inv *Investigator) Investigate(ctx context.Context, req Request) (*Result,
 
 	step := 5 * time.Second
 
-	baselineSeries, err := inv.client.CollectWindow(ctx, keys, baselineStart, baselineEnd, step)
-	if err != nil {
-		return nil, fmt.Errorf("collect baseline window: %w", err)
-	}
-	incidentSeries, err := inv.client.CollectWindow(ctx, keys, req.StartTime, req.EndTime, step)
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err != nil {
-		return nil, fmt.Errorf("collect incident window: %w", err)
-	}
+	baselineStats := make(map[collector.SignalKey]WindowStats)
+	incidentStats := make(map[collector.SignalKey]WindowStats)
 
-	deltas := make(map[collector.SignalKey]DeltaCompare)
-	windowStats := make(map[string][2]WindowStats)
-
-	for key, incSeries := range incidentSeries {
-		incStats := ComputeStats(incSeries, req.StartTime, req.EndTime)
-
-		baseSeries, ok := baselineSeries[key]
+	for _, key := range keys {
+		sig, ok := collector.GetSignal(key)
 		if !ok {
-			// No baseline data (e.g. incident at process start): use flat zero baseline.
-			baseStats := WindowStats{Key: key, Friendly: incSeries.FriendlyName, Unit: incSeries.Unit, Start: baselineStart, End: baselineEnd}
-			deltas[key] = CompareWindows(baseStats, incStats)
-			windowStats[string(key)] = [2]WindowStats{baseStats, incStats}
 			continue
 		}
 
-		baseStats := ComputeStats(baseSeries, baselineStart, baselineEnd)
+		// 1. Try classic histogram collection if signal has HistogramBase
+		if sig.HistogramBase != "" {
+			// Surface context cancellation errors immediately
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+
+			hBase, errBase := inv.client.CollectHistogram(ctx, sig.HistogramBase, baselineStart, baselineEnd, step)
+			if errBase != nil && ctx.Err() != nil {
+				return nil, errBase
+			}
+
+			hInc, errInc := inv.client.CollectHistogram(ctx, sig.HistogramBase, req.StartTime, req.EndTime, step)
+			if errInc != nil && ctx.Err() != nil {
+				return nil, errInc
+			}
+
+			// Decided JOINTLY: only use histograms if both succeeded and have observations.
+			if errBase == nil && hBase != nil && hBase.Count > 0 &&
+				errInc == nil && hInc != nil && hInc.Count > 0 {
+				baselineStats[key] = ComputeHistogramStats(*hBase, key, sig.Friendly, sig.Unit, baselineStart, baselineEnd)
+				incidentStats[key] = ComputeHistogramStats(*hInc, key, sig.Friendly, sig.Unit, req.StartTime, req.EndTime)
+				continue // Success: skip gauge fallback
+			}
+		}
+
+		// 2. Fall back to gauge/series query for BOTH windows if histogram failed or was incomplete.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		seriesMapB, errB := inv.client.CollectWindow(ctx, []collector.SignalKey{key}, baselineStart, baselineEnd, step)
+		if errB != nil && ctx.Err() != nil {
+			return nil, errB
+		}
+		if s, ok := seriesMapB[key]; ok {
+			st := ComputeStats(s, baselineStart, baselineEnd)
+			st.PreAggregated = sig.PreAggregated
+			baselineStats[key] = st
+		}
+
+		seriesMapI, errI := inv.client.CollectWindow(ctx, []collector.SignalKey{key}, req.StartTime, req.EndTime, step)
+		if errI != nil && ctx.Err() != nil {
+			return nil, errI
+		}
+		if s, ok := seriesMapI[key]; ok {
+			st := ComputeStats(s, req.StartTime, req.EndTime)
+			st.PreAggregated = sig.PreAggregated
+			incidentStats[key] = st
+		}
+	}
+
+	deltas := make(map[collector.SignalKey]DeltaCompare)
+	windowStatsMap := make(map[string][2]WindowStats)
+
+	for _, key := range keys {
+		incStats, incOK := incidentStats[key]
+		if !incOK {
+			continue
+		}
+
+		baseStats, baseOK := baselineStats[key]
+		if !baseOK {
+			sig, _ := collector.GetSignal(key)
+			baseStats = WindowStats{
+				Key:      key,
+				Friendly: sig.Friendly,
+				Unit:     sig.Unit,
+				Start:    baselineStart,
+				End:      baselineEnd,
+			}
+		}
+
 		deltas[key] = CompareWindows(baseStats, incStats)
-		windowStats[string(key)] = [2]WindowStats{baseStats, incStats}
+		windowStatsMap[string(key)] = [2]WindowStats{baseStats, incStats}
 	}
 
 	if len(deltas) == 0 {
@@ -119,6 +173,6 @@ func (inv *Investigator) Investigate(ctx context.Context, req Request) (*Result,
 		ExecutedAt:  time.Now().UTC(),
 		Deltas:      orderedDeltas,
 		Diagnosis:   diagnosis,
-		WindowStats: windowStats,
+		WindowStats: windowStatsMap,
 	}, nil
 }

@@ -112,7 +112,7 @@ func (e *HypothesisEvaluator) evalQueueSaturation(deltas map[collector.SignalKey
 	score := 0.0
 
 	// Queue depth spiked?
-	if queueDelta.ZScore > 2.0 || queueDelta.PctChangeMean > e.AnomalyThreshold {
+	if (queueDelta.ZScore != nil && *queueDelta.ZScore > 2.0) || queueDelta.PctChangeMean > e.AnomalyThreshold {
 		score += 0.35
 		h.Findings = append(h.Findings, Finding{
 			MetricName:   "vllm:num_requests_waiting",
@@ -126,7 +126,7 @@ func (e *HypothesisEvaluator) evalQueueSaturation(deltas map[collector.SignalKey
 	}
 
 	// TTFT degraded?
-	if ttftDelta.PctChangeP95 > e.AnomalyThreshold || ttftDelta.ZScore > 2.0 {
+	if ttftDelta.PctChangeP95 > e.AnomalyThreshold || (ttftDelta.ZScore != nil && *ttftDelta.ZScore > 2.0) {
 		score += 0.35
 		h.Findings = append(h.Findings, Finding{
 			MetricName:   "vllm:time_to_first_token_seconds",

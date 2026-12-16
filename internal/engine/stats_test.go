@@ -1,0 +1,624 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/grafene/fathom/internal/collector"
+)
+
+// Series is re-exported for the httptest fixtures below.
+type Series = collector.Series
+
+// ---------------------------------------------------------------------
+// ComputeHistogramStats
+// ---------------------------------------------------------------------
+
+func TestComputeHistogramStats(t *testing.T) {
+	res := collector.HistogramResult{
+		Count: 100,
+		Sum:   40,
+		Buckets: []collector.HistogramBucket{
+			{Le: 0.1, Count: 10},
+			{Le: 0.5, Count: 50},
+			{Le: 1.0, Count: 90},
+			{Le: math.Inf(1), Count: 100},
+		},
+	}
+	stats := ComputeHistogramStats(res, collector.SignalTTFTP95, "TTFT P95", "seconds",
+		time.Unix(100, 0), time.Unix(200, 0))
+
+	if !stats.HistogramSource {
+		t.Error("expected HistogramSource=true")
+	}
+	if stats.PreAggregated {
+		t.Error("expected PreAggregated=false")
+	}
+	// mean = 40/100 = 0.4
+	if math.Abs(stats.Mean-0.4) > 1e-9 {
+		t.Errorf("mean: want 0.4, got %v", stats.Mean)
+	}
+	if math.Abs(stats.P50-0.5) > 1e-9 {
+		t.Errorf("p50: want 0.5, got %v", stats.P50)
+	}
+	if math.Abs(stats.P95-1.0) > 1e-9 {
+		t.Errorf("p95: want 1.0, got %v", stats.P95)
+	}
+	if stats.Count != 100 {
+		t.Errorf("count: want 100, got %d", stats.Count)
+	}
+	// Max: observations in +Inf bucket -> should be nil (unknown)
+	if stats.Max != nil {
+		t.Errorf("max: want nil (observations in +Inf bucket), got %v", *stats.Max)
+	}
+	// StdDev: histogram source has unknown variance
+	if stats.StdDev != nil {
+		t.Errorf("stddev: want nil (unknown), got %v", *stats.StdDev)
+	}
+}
+
+// ---------------------------------------------------------------------
+// CompareWindows StatSource wiring
+// ---------------------------------------------------------------------
+
+func TestCompareWindowsStatSource(t *testing.T) {
+	cases := []struct {
+		name       string
+		base       WindowStats
+		inc        WindowStats
+		wantSource string
+	}{
+		{
+			name:       "histogram on incident",
+			base:       WindowStats{Mean: 1},
+			inc:        WindowStats{Mean: 2, HistogramSource: true},
+			wantSource: "mixed_histogram_and_gauge",
+		},
+		{
+			name:       "histogram on baseline only",
+			base:       WindowStats{Mean: 1, HistogramSource: true},
+			inc:        WindowStats{Mean: 2},
+			wantSource: "mixed_histogram_and_gauge",
+		},
+		{
+			name:       "histogram on both",
+			base:       WindowStats{Mean: 1, HistogramSource: true},
+			inc:        WindowStats{Mean: 2, HistogramSource: true},
+			wantSource: "histogram_buckets",
+		},
+		{
+			name:       "pre-aggregated gauge",
+			base:       WindowStats{Mean: 1},
+			inc:        WindowStats{Mean: 2, PreAggregated: true},
+			wantSource: "pre_aggregated_gauge",
+		},
+		{
+			name:       "raw observations",
+			base:       WindowStats{Mean: 1},
+			inc:        WindowStats{Mean: 2},
+			wantSource: "raw_observations",
+		},
+		{
+			name:       "histogram wins over preaggregated",
+			base:       WindowStats{Mean: 1, PreAggregated: true},
+			inc:        WindowStats{Mean: 2, HistogramSource: true},
+			wantSource: "mixed_histogram_and_gauge",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := CompareWindows(tc.base, tc.inc)
+			if got.StatSource != tc.wantSource {
+				t.Errorf("StatSource: want %q, got %q", tc.wantSource, got.StatSource)
+			}
+		})
+	}
+}
+
+// TestCompareWindowsPreservesDeltaMath: the StatSource wiring must not alter
+// the evaluator-consumed fields (PctChangeMean, PctChangeP95, ZScore).
+func TestCompareWindowsPreservesDeltaMath(t *testing.T) {
+	stddev := 0.5
+	base := WindowStats{Mean: 2.0, P95: 1.0, StdDev: &stddev}
+	inc := WindowStats{Mean: 4.0, P95: 2.0, HistogramSource: true}
+
+	got := CompareWindows(base, inc)
+	if math.Abs(got.PctChangeMean-100.0) > 1e-9 {
+		t.Errorf("PctChangeMean: want 100, got %v", got.PctChangeMean)
+	}
+	if math.Abs(got.PctChangeP95-100.0) > 1e-9 {
+		t.Errorf("PctChangeP95: want 100, got %v", got.PctChangeP95)
+	}
+	// z = (4-2)/0.5 = 4
+	if got.ZScore == nil || math.Abs(*got.ZScore-4.0) > 1e-9 {
+		t.Errorf("ZScore: want 4, got %v", got.ZScore)
+	}
+	if got.StatSource != "mixed_histogram_and_gauge" {
+		t.Errorf("StatSource: want mixed_histogram_and_gauge, got %q", got.StatSource)
+	}
+}
+
+// TestCompareWindowsNilStdDev: nil StdDev (e.g., histogram source) yields nil ZScore.
+func TestCompareWindowsNilStdDev(t *testing.T) {
+	inc := WindowStats{Mean: 4.0, P95: 2.0, HistogramSource: true}
+	base := WindowStats{Mean: 2.0, P95: 1.0, StdDev: nil}
+
+	got := CompareWindows(base, inc)
+	if got.ZScore != nil {
+		t.Errorf("ZScore: want nil for nil baseline stddev, got %v", *got.ZScore)
+	}
+}
+
+// ---------------------------------------------------------------------
+// Evaluator compatibility with histogram-derived deltas
+// ---------------------------------------------------------------------
+
+// TestEvaluatorFiresOnHistogramDeltas: hypothesis gates must still fire when
+// the deltas were computed from histogram-sourced stats (identical numbers).
+func TestEvaluatorFiresOnHistogramDeltas(t *testing.T) {
+	z5 := 5.0
+	z4 := 4.0
+	// Queue saturation: queue mean jumps, TTFT P95 jumps, TPOT flat, running high.
+	deltas := map[collector.SignalKey]DeltaCompare{
+		collector.SignalQueueDepth:  {Key: collector.SignalQueueDepth, PctChangeMean: 200, ZScore: &z5, IncidentMean: 15, BaselineMean: 5, Unit: "requests"},
+		collector.SignalTTFTP95:     {Key: collector.SignalTTFTP95, PctChangeP95: 150, ZScore: &z4, IncidentP95: 2.5, BaselineP95: 1.0, StatSource: "histogram_buckets", Unit: "seconds"},
+		collector.SignalTPOTP95:     {Key: collector.SignalTPOTP95, PctChangeMean: 2, IncidentP95: 0.05, BaselineP95: 0.049, Unit: "seconds"},
+		collector.SignalRunningReqs: {Key: collector.SignalRunningReqs, IncidentMean: 30, BaselineMean: 28, Unit: "requests"},
+	}
+	evaluator := &HypothesisEvaluator{AnomalyThreshold: 50}
+	diag := evaluator.Evaluate(deltas)
+
+	if diag.LikelyCause != "Inference Request Queue Saturation" {
+		t.Errorf("expected queue saturation, got %q (confidence %s)", diag.LikelyCause, diag.Confidence)
+	}
+	if diag.Confidence != "HIGH" {
+		t.Errorf("expected HIGH confidence, got %q", diag.Confidence)
+	}
+}
+
+// ---------------------------------------------------------------------
+// Investigate integration over httptest Prometheus (histogram + fallback)
+// ---------------------------------------------------------------------
+
+// histWindowFixture describes one classic histogram's per-window counter
+// advances: cumulative bucket counts by le label, plus _sum and _count
+// deltas, each as [baselineDelta, incidentDelta]. The counter starts at 0
+// at t=100 and continues monotonically across windows:
+// baseline window [100,200], incident window [200,300].
+type histWindowFixture struct {
+	buckets map[string][2]float64
+	sum     [2]float64
+	count   [2]float64
+}
+
+// windowCounterSeries builds a 2-sample counter series inside the window
+// starting at winStart. Baseline windows advance from 0 by d0; incident
+// windows continue from the baseline end value and advance by d1.
+func windowCounterSeries(labels map[string]string, winStart int64, incident bool, d0, d1 float64) Series {
+	first, last := 0.0, d0
+	if incident {
+		first, last = d0, d0+d1
+	}
+	return Series{
+		Metric: labels,
+		Values: [][2]interface{}{
+			{float64(winStart), fmt.Sprintf("%g", first)},
+			{float64(winStart + 100), fmt.Sprintf("%g", last)},
+		},
+	}
+}
+
+// histInvestigateAPI serves classic histogram series for the TTFT/TPOT
+// HistogramBase metrics; every other query returns an empty matrix, so
+// unrelated signals are simply absent from the investigation.
+func histInvestigateAPI(t *testing.T, ttft, tpot histWindowFixture) *httptest.Server {
+	t.Helper()
+
+	type builder func(winStart int64, incident bool) []Series
+	builders := map[string]builder{}
+
+	addHist := func(base string, fix histWindowFixture) {
+		builders[base+"_bucket"] = func(winStart int64, incident bool) []Series {
+			var out []Series
+			for le, d := range fix.buckets {
+				out = append(out, windowCounterSeries(map[string]string{"le": le}, winStart, incident, d[0], d[1]))
+			}
+			return out
+		}
+		builders[base+"_sum"] = func(winStart int64, incident bool) []Series {
+			return []Series{windowCounterSeries(map[string]string{}, winStart, incident, fix.sum[0], fix.sum[1])}
+		}
+		builders[base+"_count"] = func(winStart int64, incident bool) []Series {
+			return []Series{windowCounterSeries(map[string]string{}, winStart, incident, fix.count[0], fix.count[1])}
+		}
+	}
+	if ttft.buckets != nil {
+		addHist("vllm:time_to_first_token_seconds", ttft)
+	}
+	if tpot.buckets != nil {
+		addHist("vllm:time_per_output_token_seconds", tpot)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/query_range", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("query")
+		startF, _ := strconv.ParseFloat(r.URL.Query().Get("start"), 64)
+		winStart := int64(startF)
+
+		var series []Series
+		if b, ok := builders[q]; ok {
+			series = b(winStart, winStart >= 200)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"status": "success",
+			"data": map[string]interface{}{
+				"resultType": "matrix",
+				"result":     series,
+			},
+		})
+	})
+	return httptest.NewServer(mux)
+}
+
+// TestInvestigateHistogramPathOverHTTP: with classic histograms present in
+// Prometheus, Investigate must derive TTFT/TPOT stats from buckets (true
+// observation-level quantiles) and tag the evidence provenance accordingly.
+func TestInvestigateHistogramPathOverHTTP(t *testing.T) {
+	ttft := histWindowFixture{
+		buckets: map[string][2]float64{
+			"0.1":  {10, 2}, // baseline +10, incident +2
+			"0.5":  {30, 4},
+			"1.0":  {40, 8},
+			"+Inf": {40, 8},
+		},
+		sum:   [2]float64{12, 12}, // means: 12/40=0.3 -> 12/8=1.5
+		count: [2]float64{40, 8},
+	}
+	tpot := histWindowFixture{
+		buckets: map[string][2]float64{"0.05": {40, 8}},
+		sum:     [2]float64{1.6, 0.32}, // mean flat at 0.04
+		count:   [2]float64{40, 8},
+	}
+	srv := histInvestigateAPI(t, ttft, tpot)
+	defer srv.Close()
+
+	inv := NewInvestigator(collector.NewPromClient(srv.URL), 50.0)
+	start := time.Unix(200, 0).UTC()
+	end := time.Unix(300, 0).UTC()
+
+	res, err := inv.Investigate(context.Background(), Request{
+		ServiceName: "vllm", StartTime: start, EndTime: end,
+	})
+	if err != nil {
+		t.Fatalf("Investigate: %v", err)
+	}
+
+	var ttftDelta, tpotDelta *DeltaCompare
+	for i := range res.Deltas {
+		switch res.Deltas[i].Key {
+		case collector.SignalTTFTP95:
+			ttftDelta = &res.Deltas[i]
+		case collector.SignalTPOTP95:
+			tpotDelta = &res.Deltas[i]
+		}
+	}
+	if ttftDelta == nil || tpotDelta == nil {
+		t.Fatalf("expected TTFT and TPOT deltas, got %d deltas", len(res.Deltas))
+	}
+	// Signals without telemetry (queue depth, GPU, ...) must be skipped, not zero-filled.
+	if len(res.Deltas) != 2 {
+		t.Errorf("expected exactly 2 deltas, got %d", len(res.Deltas))
+	}
+
+	if ttftDelta.StatSource != "histogram_buckets" {
+		t.Errorf("TTFT StatSource: want histogram_buckets, got %q", ttftDelta.StatSource)
+	}
+	// Baseline buckets 10/30/40/40: p50 rank 20 -> 0.3, p95 rank 38 -> 0.9.
+	// Incident buckets 2/4/8/8: p50 rank 4 -> 0.5, p95 rank 7.6 -> 0.95.
+	for name, want := range map[string]struct{ got, want float64 }{
+		"baseline_mean": {ttftDelta.BaselineMean, 0.3},
+		"incident_mean": {ttftDelta.IncidentMean, 1.5},
+		"baseline_p95":  {ttftDelta.BaselineP95, 0.9},
+		"incident_p95":  {ttftDelta.IncidentP95, 0.95},
+	} {
+		if math.Abs(want.got-want.want) > 1e-9 {
+			t.Errorf("TTFT %s: want %v, got %v", name, want.want, want.got)
+		}
+	}
+
+	// Provenance must be visible on the window stats themselves.
+	ws, ok := res.WindowStats[string(collector.SignalTTFTP95)]
+	if !ok || len(ws) != 2 {
+		t.Fatalf("missing window stats for TTFT")
+	}
+	if !ws[0].HistogramSource || !ws[1].HistogramSource {
+		t.Errorf("expected HistogramSource on both windows, got %v / %v", ws[0].HistogramSource, ws[1].HistogramSource)
+	}
+	if ws[0].PreAggregated || ws[1].PreAggregated {
+		t.Error("histogram-derived stats must not be marked PreAggregated")
+	}
+	if ws[0].Count != 40 || ws[1].Count != 8 {
+		t.Errorf("observation counts: want 40/8, got %d/%d", ws[0].Count, ws[1].Count)
+	}
+
+	if tpotDelta.StatSource != "histogram_buckets" {
+		t.Errorf("TPOT StatSource: want histogram_buckets, got %q", tpotDelta.StatSource)
+	}
+	if math.Abs(tpotDelta.BaselineP95-0.0475) > 1e-9 || math.Abs(tpotDelta.IncidentP95-0.0475) > 1e-9 {
+		t.Errorf("TPOT p95 flat at 0.0475, got %v / %v", tpotDelta.BaselineP95, tpotDelta.IncidentP95)
+	}
+}
+
+// TestInvestigateHistogramFallbackOverHTTP: when the histogram queries come
+// back empty, Investigate must fall back to the pre-aggregated P95 gauges and
+// tag the evidence as pre_aggregated_gauge (not fabricate histogram stats).
+func TestInvestigateHistogramFallbackOverHTTP(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/query_range", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("query")
+		startF, _ := strconv.ParseFloat(r.URL.Query().Get("start"), 64)
+		winStart := int64(startF)
+		incident := winStart >= 200
+
+		gaugeSeries := func(vals ...float64) []Series {
+			pairs := make([][2]interface{}, 0, len(vals))
+			for i, v := range vals {
+				pairs = append(pairs, [2]interface{}{
+					float64(winStart) + float64(i)*50, fmt.Sprintf("%g", v),
+				})
+			}
+			return []Series{{Metric: map[string]string{}, Values: pairs}}
+		}
+
+		var series []Series
+		switch q {
+		case "vllm:time_to_first_token_seconds_p95":
+			if incident {
+				series = gaugeSeries(1.2, 2.0, 2.8) // mean 2.0, p95 2.72
+			} else {
+				series = gaugeSeries(0.8, 1.0, 1.2) // mean 1.0, p95 1.18
+			}
+		case "vllm:time_per_output_token_seconds_p95":
+			series = gaugeSeries(0.04, 0.04, 0.04)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"status": "success",
+			"data": map[string]interface{}{
+				"resultType": "matrix",
+				"result":     series,
+			},
+		})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	inv := NewInvestigator(collector.NewPromClient(srv.URL), 50.0)
+	start := time.Unix(200, 0).UTC()
+	end := time.Unix(300, 0).UTC()
+
+	res, err := inv.Investigate(context.Background(), Request{
+		ServiceName: "vllm", StartTime: start, EndTime: end,
+	})
+	if err != nil {
+		t.Fatalf("Investigate: %v", err)
+	}
+
+	var ttftDelta *DeltaCompare
+	for i := range res.Deltas {
+		if res.Deltas[i].Key == collector.SignalTTFTP95 {
+			ttftDelta = &res.Deltas[i]
+		}
+	}
+	if ttftDelta == nil {
+		t.Fatal("expected TTFT delta via gauge fallback")
+	}
+	if ttftDelta.StatSource != "pre_aggregated_gauge" {
+		t.Errorf("StatSource: want pre_aggregated_gauge, got %q", ttftDelta.StatSource)
+	}
+	if math.Abs(ttftDelta.BaselineP95-1.18) > 1e-9 {
+		t.Errorf("baseline p95: want 1.18, got %v", ttftDelta.BaselineP95)
+	}
+	if math.Abs(ttftDelta.IncidentP95-2.72) > 1e-9 {
+		t.Errorf("incident p95: want 2.72, got %v", ttftDelta.IncidentP95)
+	}
+
+	ws, ok := res.WindowStats[string(collector.SignalTTFTP95)]
+	if !ok || len(ws) != 2 {
+		t.Fatal("missing window stats for TTFT")
+	}
+	if ws[0].HistogramSource || ws[1].HistogramSource {
+		t.Error("fallback stats must not claim HistogramSource")
+	}
+	if !ws[0].PreAggregated || !ws[1].PreAggregated {
+		t.Error("fallback stats should be marked PreAggregated")
+	}
+}
+
+// TestInvestigatePairedFallback: baseline has histogram data, incident does
+// not. Investigate must fall back to gauges for BOTH windows.
+func TestInvestigatePairedFallback(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/query_range", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("query")
+		startF, _ := strconv.ParseFloat(r.URL.Query().Get("start"), 64)
+		winStart := int64(startF)
+		incident := winStart >= 200
+
+		var series []Series
+		switch {
+		case q == "vllm:time_to_first_token_seconds_bucket":
+			if !incident {
+				// Histogram buckets ONLY for baseline
+				series = []Series{
+					windowCounterSeries(map[string]string{"le": "0.1"}, winStart, false, 10, 0),
+					windowCounterSeries(map[string]string{"le": "+Inf"}, winStart, false, 40, 0),
+				}
+			}
+		case q == "vllm:time_to_first_token_seconds_count":
+			if !incident {
+				series = []Series{windowCounterSeries(map[string]string{}, winStart, false, 40, 0)}
+			}
+		case q == "vllm:time_to_first_token_seconds_p95":
+			// Gauge fallback provided for BOTH
+			if incident {
+				series = []Series{windowCounterSeries(map[string]string{}, winStart, true, 2.0, 0)}
+			} else {
+				series = []Series{windowCounterSeries(map[string]string{}, winStart, false, 1.0, 0)}
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"status": "success",
+			"data": map[string]interface{}{
+				"resultType": "matrix",
+				"result":     series,
+			},
+		})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	inv := NewInvestigator(collector.NewPromClient(srv.URL), 50.0)
+	res, err := inv.Investigate(context.Background(), Request{
+		ServiceName: "vllm",
+		StartTime:   time.Unix(200, 0).UTC(),
+		EndTime:     time.Unix(300, 0).UTC(),
+	})
+	if err != nil {
+		t.Fatalf("Investigate: %v", err)
+	}
+
+	var ttftDelta *DeltaCompare
+	for i := range res.Deltas {
+		if res.Deltas[i].Key == collector.SignalTTFTP95 {
+			ttftDelta = &res.Deltas[i]
+		}
+	}
+	if ttftDelta == nil {
+		t.Fatal("expected TTFT delta")
+	}
+
+	// Must be pre_aggregated_gauge because incident histogram failed
+	if ttftDelta.StatSource != "pre_aggregated_gauge" {
+		t.Errorf("StatSource: want pre_aggregated_gauge, got %q", ttftDelta.StatSource)
+	}
+
+	ws := res.WindowStats[string(collector.SignalTTFTP95)]
+	if ws[0].HistogramSource || ws[1].HistogramSource {
+		t.Errorf("HistogramSource should be false for both due to paired fallback, got %v/%v",
+			ws[0].HistogramSource, ws[1].HistogramSource)
+	}
+}
+
+func TestDeltaCompareJSONNullZScore(t *testing.T) {
+	cmp := DeltaCompare{
+		Key:          collector.SignalTTFTP95,
+		Friendly:     "TTFT P95",
+		Unit:         "seconds",
+		BaselineMean: 1.0,
+		IncidentMean: 2.0,
+		ZScore:       nil,
+	}
+	b, err := json.Marshal(cmp)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var mapOut map[string]interface{}
+	if err := json.Unmarshal(b, &mapOut); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	val, exists := mapOut["z_score"]
+	if !exists {
+		t.Fatal("expected z_score field in JSON output")
+	}
+	if val != nil {
+		t.Errorf("expected z_score to be null, got %v", val)
+	}
+}
+
+func TestInvestigatePairedFallbackInvalidSum(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/query_range", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("query")
+		startF, _ := strconv.ParseFloat(r.URL.Query().Get("start"), 64)
+		winStart := int64(startF)
+		incident := winStart >= 200
+
+		var series []Series
+		switch {
+		case q == "vllm:time_to_first_token_seconds_bucket":
+			// Buckets present for BOTH windows
+			series = []Series{
+				windowCounterSeries(map[string]string{"le": "0.1"}, winStart, incident, 10, 5),
+				windowCounterSeries(map[string]string{"le": "+Inf"}, winStart, incident, 40, 10),
+			}
+		case q == "vllm:time_to_first_token_seconds_count":
+			// Count present for BOTH windows
+			series = []Series{windowCounterSeries(map[string]string{}, winStart, incident, 40, 10)}
+		case q == "vllm:time_to_first_token_seconds_sum":
+			// Sum present ONLY for baseline window; incident sum missing/empty!
+			if !incident {
+				series = []Series{windowCounterSeries(map[string]string{}, winStart, false, 20, 5)}
+			}
+		case q == "vllm:time_to_first_token_seconds_p95":
+			// Gauge fallback provided for BOTH
+			if incident {
+				series = []Series{windowCounterSeries(map[string]string{}, winStart, true, 2.0, 0)}
+			} else {
+				series = []Series{windowCounterSeries(map[string]string{}, winStart, false, 1.0, 0)}
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"status": "success",
+			"data": map[string]interface{}{
+				"resultType": "matrix",
+				"result":     series,
+			},
+		})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	inv := NewInvestigator(collector.NewPromClient(srv.URL), 50.0)
+	res, err := inv.Investigate(context.Background(), Request{
+		ServiceName: "vllm",
+		StartTime:   time.Unix(200, 0).UTC(),
+		EndTime:     time.Unix(300, 0).UTC(),
+	})
+	if err != nil {
+		t.Fatalf("Investigate: %v", err)
+	}
+
+	var ttftDelta *DeltaCompare
+	for i := range res.Deltas {
+		if res.Deltas[i].Key == collector.SignalTTFTP95 {
+			ttftDelta = &res.Deltas[i]
+		}
+	}
+	if ttftDelta == nil {
+		t.Fatal("expected TTFT delta")
+	}
+
+	// Must trigger paired fallback -> pre_aggregated_gauge for BOTH windows
+	if ttftDelta.StatSource != "pre_aggregated_gauge" {
+		t.Errorf("StatSource: want pre_aggregated_gauge, got %q", ttftDelta.StatSource)
+	}
+
+	ws := res.WindowStats[string(collector.SignalTTFTP95)]
+	if ws[0].HistogramSource || ws[1].HistogramSource {
+		t.Errorf("HistogramSource should be false for both due to paired fallback, got %v/%v",
+			ws[0].HistogramSource, ws[1].HistogramSource)
+	}
+}

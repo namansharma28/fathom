@@ -17,6 +17,7 @@ const (
 	SignalSwappedReqs     SignalKey = "num_requests_swapped"
 	SignalKVCacheUsage    SignalKey = "gpu_cache_usage_perc"
 	SignalPreemptions     SignalKey = "num_preemptions_total"
+	SignalCompletedReqs   SignalKey = "request_success_total"
 	SignalAvgPromptTokens SignalKey = "avg_prompt_tokens"
 	SignalArrivalRate     SignalKey = "request_arrival_rate_rps"
 	SignalGPUUtil         SignalKey = "gpu_util_percent"
@@ -31,24 +32,43 @@ type Signal struct {
 	Unit     string
 	Friendly string // human-readable name for evidence reports
 	Counter  bool   // true if the metric is a monotonic counter (use rate/increase)
+
+	// PreAggregated marks signals whose underlying metric is already a
+	// summary statistic (e.g. a per-scrape P95 gauge) rather than raw
+	// observations. Window statistics over such series are approximations
+	// (a quantile of quantiles); when HistogramBase is available the engine
+	// prefers histogram-derived statistics instead.
+	PreAggregated bool `json:"pre_aggregated,omitempty"`
+
+	// HistogramBase, when set, names the base metric of a Prometheus native
+	// histogram (<base>_bucket/_sum/_count counters). Whole-window quantiles
+	// and the mean are then computed from the buckets — true
+	// observation-level statistics — instead of from the step series above.
+	HistogramBase string `json:"histogram_base,omitempty"`
 }
 
 // signals defines the full catalogue of queried telemetry signals.
-// These PromQL queries match the simulator's exposition format. Real
-// vLLM deployments expose histogram metrics; integration adapters for
-// real clusters will map these keys onto `_bucket` aggregations.
+// These PromQL queries match the simulator's exposition format. TTFT and
+// TPOT additionally declare HistogramBase entries following real vLLM
+// conventions (vllm:time_to_first_token_seconds_bucket{le=...} etc.); when
+// those histograms exist in Prometheus, whole-window quantiles are computed
+// from buckets instead of averaging the per-step P95 gauges.
 var signals = map[SignalKey]Signal{
 	SignalTTFTP95: {
-		Key:      SignalTTFTP95,
-		PromQL:   `vllm:time_to_first_token_seconds_p95`,
-		Unit:     "seconds",
-		Friendly: "Time to First Token (P95)",
+		Key:           SignalTTFTP95,
+		PromQL:        `vllm:time_to_first_token_seconds_p95`,
+		Unit:          "seconds",
+		Friendly:      "Time to First Token (P95)",
+		PreAggregated: true,
+		HistogramBase: `vllm:time_to_first_token_seconds`,
 	},
 	SignalTPOTP95: {
-		Key:      SignalTPOTP95,
-		PromQL:   `vllm:time_per_output_token_seconds_p95`,
-		Unit:     "seconds",
-		Friendly: "Time per Output Token (P95)",
+		Key:           SignalTPOTP95,
+		PromQL:        `vllm:time_per_output_token_seconds_p95`,
+		Unit:          "seconds",
+		Friendly:      "Time per Output Token (P95)",
+		PreAggregated: true,
+		HistogramBase: `vllm:time_per_output_token_seconds`,
 	},
 	SignalQueueDepth: {
 		Key:      SignalQueueDepth,
@@ -79,6 +99,13 @@ var signals = map[SignalKey]Signal{
 		PromQL:   `vllm:num_preemptions_total`,
 		Unit:     "count",
 		Friendly: "Request Preemptions",
+		Counter:  true,
+	},
+	SignalCompletedReqs: {
+		Key:      SignalCompletedReqs,
+		PromQL:   `vllm:request_success_total`,
+		Unit:     "count",
+		Friendly: "Completed Requests",
 		Counter:  true,
 	},
 	SignalAvgPromptTokens: {

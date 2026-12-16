@@ -12,19 +12,35 @@ import (
 )
 
 // WindowStats summarizes a signal over one time window.
+//
+// Percentile Calculation Limitations & Methodological Notes:
+//  1. Raw Metric Series: For raw observations (e.g. queue depth, cache usage),
+//     P50/P95/P99 are exact empirical quantiles computed via linear interpolation
+//     over the sorted window sample set.
+//  2. Pre-Aggregated Gauges: When underlying Prometheus metrics are pre-calculated
+//     per-scrape gauge summaries (e.g. vllm:time_to_first_token_seconds_p95),
+//     sample statistics represent a "quantile of quantiles". The mean describes
+//     average tail latency across evaluation steps, while Max represents the peak
+//     step degradation.
+//  3. Native Histogram Buckets: When Prometheus histogram buckets are available
+//     (vllm:time_to_first_token_seconds_bucket{le=...}), whole-window quantiles
+//     are estimated via histogram_quantile over rate/increase across the full window,
+//     yielding mathematically defensible observation-level quantiles across all replicas.
 type WindowStats struct {
-	Key      collector.SignalKey `json:"key"`
-	Friendly string              `json:"friendly_name"`
-	Unit     string              `json:"unit"`
-	Mean     float64             `json:"mean"`
-	P50      float64             `json:"p50"`
-	P95      float64             `json:"p95"`
-	P99      float64             `json:"p99"`
-	Max      float64             `json:"max"`
-	StdDev   float64             `json:"std_dev"`
-	Count    int                 `json:"sample_count"`
-	Start    time.Time           `json:"window_start"`
-	End      time.Time           `json:"window_end"`
+	Key             collector.SignalKey `json:"key"`
+	Friendly        string              `json:"friendly_name"`
+	Unit            string              `json:"unit"`
+	Mean            float64             `json:"mean"`
+	P50             float64             `json:"p50"`
+	P95             float64             `json:"p95"`
+	P99             float64             `json:"p99"`
+	Max             *float64            `json:"max"`
+	StdDev          *float64            `json:"std_dev"`
+	Count           int                 `json:"sample_count"`
+	Start           time.Time           `json:"window_start"`
+	End             time.Time           `json:"window_end"`
+	PreAggregated   bool                `json:"pre_aggregated,omitempty"`   // true if underlying signal was step P95 gauge
+	HistogramSource bool                `json:"histogram_source,omitempty"` // true if calculated from histogram buckets
 }
 
 // ComputeStats derives summary statistics for a signal series.
@@ -58,16 +74,71 @@ func ComputeStats(series collector.SignalSeries, start, end time.Time) WindowSta
 	stats.P50 = percentile(vals, 0.50)
 	stats.P95 = percentile(vals, 0.95)
 	stats.P99 = percentile(vals, 0.99)
-	stats.Max = vals[len(vals)-1]
+	maxVal := vals[len(vals)-1]
+	stats.Max = &maxVal
 
 	var variance float64
 	for _, v := range vals {
 		d := v - stats.Mean
 		variance += d * d
 	}
-	stats.StdDev = math.Sqrt(variance / float64(len(vals)))
+	stdDev := math.Sqrt(variance / float64(len(vals)))
+	stats.StdDev = &stdDev
 
 	return stats
+}
+
+// ComputeHistogramStats derives WindowStats from a classic Prometheus HistogramResult.
+func ComputeHistogramStats(res collector.HistogramResult, key collector.SignalKey, friendly, unit string, start, end time.Time) WindowStats {
+	mean := 0.0
+	if res.Count > 0 {
+		mean = res.Sum / res.Count
+	}
+
+	p50 := collector.HistogramQuantile(0.50, res.Buckets)
+	p95 := collector.HistogramQuantile(0.95, res.Buckets)
+	p99 := collector.HistogramQuantile(0.99, res.Buckets)
+
+	var maxVal *float64
+	var prevCount float64
+	hasObservationsInFiniteBuckets := false
+	var highestFiniteLe float64
+
+	for _, b := range res.Buckets {
+		if math.IsInf(b.Le, 1) {
+			if b.Count > prevCount {
+				// Observations in +Inf bucket -> Max is truly unknown
+				maxVal = nil
+			} else if hasObservationsInFiniteBuckets {
+				// No observations in +Inf, use the highest finite bound that had observations
+				m := highestFiniteLe
+				maxVal = &m
+			}
+			break
+		}
+		if b.Count > prevCount {
+			hasObservationsInFiniteBuckets = true
+			highestFiniteLe = b.Le
+		}
+		prevCount = b.Count
+	}
+
+	return WindowStats{
+		Key:             key,
+		Friendly:        friendly,
+		Unit:            unit,
+		Mean:            mean,
+		P50:             p50,
+		P95:             p95,
+		P99:             p99,
+		Max:             maxVal,
+		StdDev:          nil,
+		Count:           int(res.Count),
+		Start:           start,
+		End:             end,
+		PreAggregated:   false,
+		HistogramSource: true,
+	}
 }
 
 // percentile computes the p-th (0..1) percentile of a sorted slice.
@@ -96,7 +167,12 @@ type DeltaCompare struct {
 	IncidentP95   float64             `json:"incident_p95"`
 	PctChangeMean float64             `json:"pct_change_mean"`
 	PctChangeP95  float64             `json:"pct_change_p95"`
-	ZScore        float64             `json:"z_score"` // incident mean deviation vs baseline distribution
+	ZScore        *float64            `json:"z_score"` // incident mean deviation vs baseline distribution
+	// StatSource discloses how the P95 values were derived so evidence
+	// consumers can weigh them accordingly: "histogram_buckets" (whole-window
+	// observation-level quantiles from Prometheus histogram counters) or
+	// "pre_aggregated_gauge" (quantile-of-quantiles over per-step P95 gauges).
+	StatSource string `json:"stat_source,omitempty"`
 }
 
 // CompareWindows computes deltas between baseline and incident statistics.
@@ -114,9 +190,6 @@ func CompareWindows(baseline, incident WindowStats) DeltaCompare {
 	if baseline.Mean > 0 {
 		cmp.PctChangeMean = ((incident.Mean - baseline.Mean) / baseline.Mean) * 100.0
 	} else if incident.Mean > 0 {
-		// Constant-zero baseline jumping to a nonzero incident mean: percentage
-		// is mathematically undefined, but the jump is unambiguous. Use a
-		// sentinel so evaluator gates (pct > threshold) fire.
 		cmp.PctChangeMean = 100.0
 	}
 	if baseline.P95 > 0 {
@@ -125,12 +198,24 @@ func CompareWindows(baseline, incident WindowStats) DeltaCompare {
 		cmp.PctChangeP95 = 100.0
 	}
 
-	// Z-score: how many baseline standard deviations the incident mean sits at.
-	// Absolute-jump fallback: pct change is 0 when baseline.Mean == 0, and z
-	// is 0 when baseline.StdDev == 0 — a constant-zero baseline jumping to a
-	// large incident mean would otherwise pass both gates undetected.
-	if baseline.StdDev > 1e-9 {
-		cmp.ZScore = (incident.Mean - baseline.Mean) / baseline.StdDev
+	if baseline.StdDev != nil && *baseline.StdDev > 1e-9 {
+		z := (incident.Mean - baseline.Mean) / *baseline.StdDev
+		cmp.ZScore = &z
+	}
+
+	if incident.HistogramSource && baseline.HistogramSource {
+		cmp.StatSource = "histogram_buckets"
+	} else if incident.HistogramSource || baseline.HistogramSource {
+		cmp.StatSource = "mixed_histogram_and_gauge"
+	} else if incident.PreAggregated || baseline.PreAggregated {
+		cmp.StatSource = "pre_aggregated_gauge"
+	} else {
+		cmp.StatSource = "raw_observations"
+	}
+
+	if incident.HistogramSource {
+		cmp.BaselineMean = baseline.Mean
+		cmp.IncidentMean = incident.Mean
 	}
 
 	return cmp

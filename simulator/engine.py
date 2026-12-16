@@ -25,6 +25,43 @@ TICK_SECONDS = 0.05
 SWAP_IN_THRESHOLD = 0.92   # swapped-out requests return only below this
 PREEMPT_THRESHOLD = 0.96   # running requests are preempted above this
 
+# Latency histogram bucket boundaries (seconds) for TTFT/TPOT exposition,
+# upper bounds in ascending order; a "+Inf" bucket is rendered implicitly.
+LATENCY_BUCKETS = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
+
+
+class CumulativeHistogram:
+    """Classic Prometheus histogram accumulator with counter semantics.
+
+    Tracks cumulative bucket counts (one per upper bound), total observation
+    count, and total observation sum. State is updated once per observation
+    and lives entirely outside the bounded completed-request history, so
+    bucket/count/sum series never decrease during normal simulator operation.
+    They reset only when the simulator process restarts, which Prometheus
+    interprets as a regular counter reset.
+    """
+
+    def __init__(self, buckets: List[float]):
+        self.buckets = sorted(buckets)
+        # _cumulative[i] = number of observations <= buckets[i]. Each observe()
+        # touches every covering bucket, so counts stay cumulative without
+        # any per-scrape recomputation.
+        self._cumulative = [0] * len(self.buckets)
+        self.count = 0
+        self.sum = 0.0
+
+    def observe(self, value: float) -> None:
+        """Record one observation into the histogram."""
+        self.count += 1
+        self.sum += value
+        for i, upper in enumerate(self.buckets):
+            if value <= upper:
+                self._cumulative[i] += 1
+
+    def bucket_counts(self) -> List[int]:
+        """Cumulative counts, one per bucket bound, ascending."""
+        return list(self._cumulative)
+
 
 @dataclass
 class SimulatedRequest:
@@ -82,6 +119,16 @@ class SimulatedInferenceEngine:
         self.swapped: List[SimulatedRequest] = []
         self.completed: List[SimulatedRequest] = []
         self.total_preemptions = 0
+        # True cumulative completed-request counter for exposition; the
+        # bounded self.completed list cannot serve as a counter source
+        # because eviction would make it decrease.
+        self.total_completed = 0
+
+        # Cumulative latency histograms (TTFT / TPOT). Observed once per
+        # completed request, independent of the bounded self.completed list,
+        # so the exposed counters are monotonic until process restart.
+        self.ttft_histogram = CumulativeHistogram(LATENCY_BUCKETS)
+        self.tpot_histogram = CumulativeHistogram(LATENCY_BUCKETS)
 
         # True arrival timestamps (requests/s over a rolling window).
         self.submit_times: Deque[float] = deque()
@@ -333,6 +380,8 @@ class SimulatedInferenceEngine:
                         req.finished_at = now
                         self.running.remove(req)
                         self.completed.append(req)
+                        self.total_completed += 1
+                        self._record_latency_observation(req)
                         # Keep last 500 completed for metrics
                         if len(self.completed) > 500:
                             self.completed.pop(0)
@@ -382,6 +431,23 @@ class SimulatedInferenceEngine:
             if len(self.history) > self.history_max:
                 self.history.pop(0)
 
+    def _record_latency_observation(self, req: SimulatedRequest) -> None:
+        """Record a completed request's TTFT/TPOT into the cumulative
+        histograms. Called from tick() under self.lock, exactly once per
+        request completion, using the same definitions as the snapshot
+        P95 gauges:
+            TTFT = first_token_at - queued_at
+            TPOT = (finished_at - first_token_at) / generated_tokens
+        Requests without a positive TTFT or a positive decode time (e.g.
+        zero generated tokens) are excluded, matching the snapshot filters.
+        """
+        if req.ttft_seconds > 0:
+            self.ttft_histogram.observe(req.ttft_seconds)
+        if req.finished_at > req.first_token_at > 0 and req.generated_tokens > 0:
+            gen_time = req.finished_at - req.first_token_at
+            if gen_time > 0:
+                self.tpot_histogram.observe(gen_time / req.generated_tokens)
+
     # ------------------------------------------------------------------
     # Prometheus exposition
     # ------------------------------------------------------------------
@@ -407,11 +473,37 @@ class SimulatedInferenceEngine:
                 lines.append(f"# TYPE {name} gauge")
                 lines.append(f"{name}{model_label} {value}")
 
+            def histogram(name, help_text, hist):
+                """Render a classic Prometheus histogram from cumulative
+                state. Bucket, +Inf, count, and sum series all carry the
+                same labels; all values are cumulative counters."""
+                lines.append(f"# HELP {name} {help_text}")
+                lines.append(f"# TYPE {name} histogram")
+                for upper, count in zip(hist.buckets, hist.bucket_counts()):
+                    lines.append(f'{name}_bucket{{le="{upper}",model="llama-3-70b",engine_version="{latest.get("engine_version", "v0.4.2")}"}} {count}')
+                # +Inf bucket always equals the total observation count.
+                lines.append(f'{name}_bucket{{le="+Inf",model="llama-3-70b",engine_version="{latest.get("engine_version", "v0.4.2")}"}} {hist.count}')
+                lines.append(f'{name}_count{model_label} {hist.count}')
+                lines.append(f'{name}_sum{model_label} {round(hist.sum, 6)}')
+
+            histogram("vllm:time_to_first_token_seconds",
+                      "Histogram of TTFT in seconds",
+                      self.ttft_histogram)
+            histogram("vllm:time_per_output_token_seconds",
+                      "Histogram of TPOT in seconds",
+                      self.tpot_histogram)
+
             gauge("vllm:num_requests_waiting", "Simulated requests queued waiting", latest["num_requests_waiting"])
             gauge("vllm:num_requests_running", "Simulated requests currently running", latest["num_requests_running"])
             gauge("vllm:num_requests_swapped", "Simulated requests swapped out", latest["num_requests_swapped"])
             gauge("vllm:gpu_cache_usage_perc", "Simulated KV cache usage ratio (0-1)", round(latest["gpu_cache_usage_perc"], 4))
-            gauge("vllm:num_preemptions_total", "Simulated total request preemptions", latest["num_preemptions_total"])
+            lines.append(f"# HELP vllm:num_preemptions_total Simulated total request preemptions")
+            lines.append(f"# TYPE vllm:num_preemptions_total counter")
+            lines.append(f"vllm:num_preemptions_total{model_label} {latest['num_preemptions_total']}")
+
+            lines.append(f"# HELP vllm:request_success_total Simulated total completed requests")
+            lines.append(f"# TYPE vllm:request_success_total counter")
+            lines.append(f"vllm:request_success_total{model_label} {self.total_completed}")
             gauge("vllm:time_to_first_token_seconds_p95", "Simulated P95 TTFT in seconds", round(latest["ttft_p95_seconds"], 4))
             gauge("vllm:time_per_output_token_seconds_p95", "Simulated P95 TPOT in seconds", round(latest["tpot_p95_seconds"], 4))
             gauge("vllm:avg_prompt_tokens", "Simulated average prompt token count", round(latest["avg_prompt_tokens"], 1))
