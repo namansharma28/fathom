@@ -57,29 +57,33 @@ LLM inference is fundamentally distinct from traditional stateless web service e
 ### 2.1 vLLM Metrics Architecture
 vLLM utilizes **PagedAttention** to allocate memory for KV caches in discrete blocks. It exposes native Prometheus metrics on its metrics endpoint (default `:8000/metrics`).
 
-#### Critical vLLM Prometheus Metrics
+#### Critical vLLM Prometheus Metrics (V1 engine)
 
 ```prometheus
 # Request Queuing & Batching States
 vllm:num_requests_waiting{model="..."} gauge     # Requests queued waiting for KV allocation
 vllm:num_requests_running{model="..."} gauge     # Requests currently executing in iteration
-vllm:num_requests_swapped{model="..."} gauge     # Requests swapped out to CPU RAM due to VRAM pressure
+# V1 note: vllm:num_requests_swapped was REMOVED in V1 — the scheduler
+# preempts/recomputes instead of swapping to CPU RAM. Use the preemption
+# counter below as the KV-exhaustion evidence instead.
 
 # Memory & Cache Health
-vllm:gpu_cache_usage_perc{model="..."} gauge     # Fraction of GPU KV cache memory used (0.0 - 1.0)
-vllm:cpu_cache_usage_perc{model="..."} gauge     # Fraction of CPU KV cache memory used
+vllm:kv_cache_usage_perc{model="..."} gauge      # Fraction of GPU KV cache blocks in use (0.0 - 1.0 ratio)
 vllm:num_preemptions_total{model="..."} counter  # Total requests preempted/re-queued due to KV OOM
 
-# Latency Histograms
-vllm:time_to_first_token_seconds_bucket{le="..."}      # TTFT histogram
-vllm:time_per_output_token_seconds_bucket{le="..."}   # TPOT / ITL histogram
-vllm:e2e_request_latency_seconds_bucket{le="..."}     # E2E request latency histogram
+# Latency Histograms (request-level, cumulative)
+vllm:time_to_first_token_seconds_bucket{le="..."}          # TTFT histogram
+vllm:request_time_per_output_token_seconds_bucket{le="..."} # TPOT histogram (V1 name)
+vllm:e2e_request_latency_seconds_bucket{le="..."}           # E2E request latency histogram
 
-# Token & Prompt Telemetry
-vllm:request_prompt_tokens_bucket{le="..."}            # Input token length distribution
-vllm:request_generation_tokens_bucket{le="..."}        # Output token length distribution
-vllm:avg_prompt_throughput_tok_per_s gauge             # Prefill token processing rate
-vllm:avg_generation_throughput_tok_per_s gauge         # Decode token generation rate
+# Request Lifecycle Counters
+vllm:request_success_total{model="..."} counter             # Finished requests (SUCCESS finish reason)
+
+# Token Throughput Gauges
+vllm:prompt_tokens_total{model="..."} counter               # Total prefill tokens processed
+vllm:generation_tokens_total{model="..."} counter           # Total generated tokens
+vllm:avg_prompt_throughput_tok_per_s gauge                  # Prefill token processing rate
+vllm:avg_generation_throughput_tok_per_s gauge              # Decode token generation rate
 ```
 
 ### 2.2 SGLang Metrics Architecture
@@ -119,7 +123,7 @@ In LLM decode phases, `DCGM_FI_DEV_GPU_UTIL` might appear at 90-100%, but `DCGM_
 |---|---|---|---|
 | **High TTFT Spike** | `vllm:num_requests_waiting` $\uparrow$<br>`vllm:time_to_first_token_seconds` $\uparrow$ | **Queue Backpressure / Admission Delay** | High request arrival rate (`http_requests_total`), static `max_num_seqs` limit reached. |
 | **High TTFT + Normal Queue** | `vllm:num_requests_waiting` $\approx 0$<br>`vllm:request_prompt_tokens` $\uparrow\uparrow$ | **Large Prompt Prefill Delay** | Prompt token count distribution (`vllm:request_prompt_tokens`) shifted to large context window (>16k tokens). |
-| **High ITL / Slower Generation** | `vllm:gpu_cache_usage_perc` $\approx 1.0$<br>`vllm:num_preemptions_total` $\uparrow$ | **KV Cache Exhaustion & Preemption** | KV cache usage maxed out, request swapping to CPU (`vllm:num_requests_swapped` > 0) or preempted. |
+| **High ITL / Slower Generation** | `vllm:kv_cache_usage_perc` $\approx 1.0$<br>`vllm:num_preemptions_total` $\uparrow$ | **KV Cache Exhaustion & Preemption** | KV cache usage maxed out, request preempted/recomputed instead of swapped to CPU RAM. Exposes `simulated:num_requests_swapped` under the `simulated:` namespace for backward-compatible demonstration only. |
 | **E2E Latency Spike Across All Services** | `DCGM_FI_DEV_GPU_TEMP` > 80°C<br>`DCGM_FI_DEV_CLOCK_THROTTLE` != 0 | **Hardware Thermal Throttling** | DCGM throttle bitmask active, GPU core clock speed drop correlated with temperature peak. |
 | **Post-Deployment Latency Regression** | Pod creation timestamp correlated with TTFT step increase | **Config Regression (e.g. `max_model_len` or `gpu_memory_utilization`)** | Deployment event timestamp aligns with metric shift; lower concurrency threshold. |
 

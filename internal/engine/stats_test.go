@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -157,6 +158,144 @@ func TestCompareWindowsNilStdDev(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------
+// KV cache saturation dwell probe
+// ---------------------------------------------------------------------
+
+// TestComputeStatsKVSaturationDwell: the dwell statistic must measure the
+// fraction of samples at/above the 0.90 KV capacity threshold, resisting the
+// preemption-cycle oscillation that drags mean and P95 below absolute gates.
+func TestComputeStatsKVSaturationDwell(t *testing.T) {
+	// Real incident-window samples from a scenario-B run (UTC 23:20–23:21):
+	// mean 0.853, P95 0.946 — both below their absolute gates — while the
+	// cache spends 68% of the window at/above 0.90.
+	samples := []float64{0.0355, 0.931, 0.9455, 0.847, 0.905, 0.9095, 0.943, 0.8015, 0.9085, 0.946, 0.9045, 0.952, 0.859, 0.813, 0.91, 0.9315, 0.9225, 0.818, 0.923}
+	start := time.Unix(1000, 0)
+	series := collector.SignalSeries{Key: collector.SignalKVCacheUsage, Observations: make([]collector.Observation, 0, len(samples))}
+	for i, v := range samples {
+		series.Observations = append(series.Observations, collector.Observation{
+			Timestamp: start.Add(time.Duration(i) * 5 * time.Second),
+			Value:     v,
+		})
+	}
+	stats := ComputeStats(series, start, start.Add(time.Duration(len(samples))*5*time.Second))
+
+	if stats.SaturationDwell == nil {
+		t.Fatal("expected SaturationDwell for KV cache usage series")
+	}
+	// 13 of 19 samples >= 0.90.
+	if math.Abs(*stats.SaturationDwell-13.0/19.0) > 1e-9 {
+		t.Errorf("SaturationDwell: want %v, got %v", 13.0/19.0, *stats.SaturationDwell)
+	}
+	// Sanity: this window defeats both absolute probes.
+	if stats.Mean > 0.90 {
+		t.Errorf("fixture drift: mean %v no longer below 0.90 gate", stats.Mean)
+	}
+	if stats.P95 > 0.95 {
+		t.Errorf("fixture drift: p95 %v no longer below 0.95 gate", stats.P95)
+	}
+
+	// Steady low cache: dwell must be 0, not nil (samples exist).
+	low := collector.SignalSeries{Key: collector.SignalKVCacheUsage, Observations: []collector.Observation{
+		{Timestamp: start, Value: 0.1},
+		{Timestamp: start.Add(5 * time.Second), Value: 0.2},
+	}}
+	lowStats := ComputeStats(low, start, start.Add(10*time.Second))
+	if lowStats.SaturationDwell == nil || *lowStats.SaturationDwell != 0 {
+		t.Errorf("low cache dwell: want 0, got %v", lowStats.SaturationDwell)
+	}
+
+	// Non-capacity signals must not claim a dwell statistic.
+	other := collector.SignalSeries{Key: collector.SignalQueueDepth, Observations: []collector.Observation{
+		{Timestamp: start, Value: 0.95},
+	}}
+	otherStats := ComputeStats(other, start, start.Add(5*time.Second))
+	if otherStats.SaturationDwell != nil {
+		t.Errorf("queue depth dwell: want nil, got %v", *otherStats.SaturationDwell)
+	}
+}
+
+// TestEvaluatorKVCacheDwellProbe: oscillating saturation (mean and P95 below
+// their absolute gates) must still fire the KV finding via the dwell probe.
+func TestEvaluatorKVCacheDwellProbe(t *testing.T) {
+	dwell := 13.0 / 19.0 // 68% of window at/above 0.90
+	deltas := map[collector.SignalKey]DeltaCompare{
+		collector.SignalKVCacheUsage: {
+			Key: collector.SignalKVCacheUsage, Friendly: "KV Cache Usage", Unit: "ratio",
+			BaselineMean: 0.044, IncidentMean: 0.853, IncidentP95: 0.946,
+			SaturationDwell: &dwell,
+		},
+		collector.SignalTPOTP95: {
+			Key: collector.SignalTPOTP95, Friendly: "Time per Output Token (P95)", Unit: "seconds",
+			BaselineP95: 0.0243, IncidentP95: 0.50, PctChangeP95: 1961.9,
+		},
+		collector.SignalPreemptions: {
+			Key: collector.SignalPreemptions, Friendly: "Request Preemptions", Unit: "preemptions/step",
+			BaselineMean: 0, IncidentMean: 1.4,
+		},
+	}
+	evaluator := &HypothesisEvaluator{AnomalyThreshold: 50}
+	diag := evaluator.Evaluate(deltas)
+
+	if diag.LikelyCause != "KV Cache Exhaustion & Request Preemption" {
+		t.Fatalf("expected KV cache exhaustion, got %q (confidence %s)", diag.LikelyCause, diag.Confidence)
+	}
+	if diag.Confidence != "HIGH" {
+		t.Errorf("expected HIGH confidence (0.30 dwell + 0.30 TPOT + 0.15 preemptions = 0.75), got %q", diag.Confidence)
+	}
+
+	// The KV finding must disclose the dwell measurement.
+	foundDwell := false
+	for _, f := range diag.Findings {
+		if f.MetricName == "vllm:kv_cache_usage_perc" && strings.Contains(f.Observation, "68% of the incident window") {
+			foundDwell = true
+		}
+	}
+	if !foundDwell {
+		t.Error("expected KV finding citing dwell fraction of the incident window")
+	}
+
+	// Preemption evidence must appear.
+	foundPreempt := false
+	for _, f := range diag.Findings {
+		if f.MetricName == "vllm:num_preemptions_total" && f.Relevance == Supports {
+			foundPreempt = true
+		}
+	}
+	if !foundPreempt {
+		t.Error("expected preemption finding as supporting evidence")
+	}
+}
+
+// TestEvaluatorKVCacheBelowDwellGate: transient excursions must NOT fire the
+// dwell probe — a genuine momentary spike (< 50% dwell) with flat TPOT and no
+// preemptions must leave KV exhaustion LOW.
+func TestEvaluatorKVCacheBelowDwellGate(t *testing.T) {
+	lowDwell := 0.2 // one-in-five samples; not sustained saturation
+	deltas := map[collector.SignalKey]DeltaCompare{
+		collector.SignalKVCacheUsage: {
+			Key: collector.SignalKVCacheUsage, Unit: "ratio",
+			BaselineMean: 0.4, IncidentMean: 0.75, IncidentP95: 0.93,
+			SaturationDwell: &lowDwell,
+		},
+	}
+	evaluator := &HypothesisEvaluator{AnomalyThreshold: 50}
+	diag := evaluator.Evaluate(deltas)
+
+	// Find the KV hypothesis among the alternatives (its confidence must be LOW).
+	for _, alt := range diag.Alternatives {
+		if strings.Contains(alt, "KV Cache Exhaustion") && !strings.Contains(alt, "(confidence 0%)") {
+			// Confidence is rendered as an integer percentage; 30%/15% would show.
+			if !strings.Contains(alt, "confidence 0%") {
+				t.Errorf("KV hypothesis should score 0 without dwell/TPOT/preemptions, got %q", alt)
+			}
+		}
+	}
+	if diag.LikelyCause == "KV Cache Exhaustion & Request Preemption" && diag.Confidence != "LOW" {
+		t.Errorf("transient KV excursion must not gain confidence, got %s", diag.Confidence)
+	}
+}
+
+// ---------------------------------------------------------------------
 // Evaluator compatibility with histogram-derived deltas
 // ---------------------------------------------------------------------
 
@@ -239,12 +378,8 @@ func histInvestigateAPI(t *testing.T, ttft, tpot histWindowFixture) *httptest.Se
 			return []Series{windowCounterSeries(map[string]string{}, winStart, incident, fix.count[0], fix.count[1])}
 		}
 	}
-	if ttft.buckets != nil {
-		addHist("vllm:time_to_first_token_seconds", ttft)
-	}
-	if tpot.buckets != nil {
-		addHist("vllm:time_per_output_token_seconds", tpot)
-	}
+	addHist("vllm:time_to_first_token_seconds", ttft)
+	addHist("vllm:request_time_per_output_token_seconds", tpot)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/query_range", func(w http.ResponseWriter, r *http.Request) {
@@ -357,6 +492,80 @@ func TestInvestigateHistogramPathOverHTTP(t *testing.T) {
 	}
 }
 
+// modelAmbiguityAPI serves /api/v1/query (used by DiscoverModels) listing
+// distinct `model_name` series; no range data is needed because the guard
+// fires before collection.
+func modelAmbiguityAPI(t *testing.T, models []string) *httptest.Server {
+	t.Helper()
+	var vec []Series
+	for _, m := range models {
+		vec = append(vec, Series{Metric: map[string]string{"model_name": m, "engine": "0"}})
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/query", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"status": "success",
+			"data": map[string]interface{}{
+				"resultType": "vector",
+				"result":     vec,
+			},
+		})
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// TestInvestigateNoSelectedModelMultipleAvailable: when no model selector is
+// configured and the deployment serves multiple models, Investigate must
+// refuse with an actionable ErrModelAmbiguity (listing the models) rather
+// than averaging unrelated models together.
+func TestInvestigateNoSelectedModelMultipleAvailable(t *testing.T) {
+	srv := modelAmbiguityAPI(t, []string{"llama-3-70b", "mistral-8x7b"})
+	inv := NewInvestigator(collector.NewPromClient(srv.URL), 50.0)
+
+	_, err := inv.Investigate(context.Background(), Request{
+		ServiceName: "vllm",
+		StartTime:   time.Unix(200, 0).UTC(),
+		EndTime:     time.Unix(300, 0).UTC(),
+	})
+	amb, ok := err.(*ErrModelAmbiguity)
+	if !ok {
+		t.Fatalf("expected *ErrModelAmbiguity, got %v", err)
+	}
+	if len(amb.Models) != 2 || amb.Models[0] != "llama-3-70b" || amb.Models[1] != "mistral-8x7b" {
+		t.Fatalf("expected both discovered models listed, got %v", amb.Models)
+	}
+	if !strings.Contains(amb.Error(), "llama-3-70b") || !strings.Contains(amb.Error(), "VLLM_MODEL") {
+		t.Errorf("ambiguity message should be actionable; got %q", amb.Error())
+	}
+}
+
+// TestInvestigateSelectedModelProceeds: with a selector configured, the
+// guard is bypassed and collection proceeds even on a multi-model backend.
+func TestInvestigateSelectedModelProceeds(t *testing.T) {
+	srv := modelAmbiguityAPI(t, []string{"llama-3-70b", "mistral-8x7b"})
+	c := collector.NewPromClient(srv.URL)
+	c.SetModelSelector("llama-3-70b")
+	inv := NewInvestigator(c, 50.0)
+
+	// No range data is served, so the investigation should reach the
+	// "no incident-window telemetry available" error — proving the model
+	// guard did NOT fire (it would have returned ErrModelAmbiguity instead).
+	_, err := inv.Investigate(context.Background(), Request{
+		ServiceName: "vllm",
+		StartTime:   time.Unix(200, 0).UTC(),
+		EndTime:     time.Unix(300, 0).UTC(),
+	})
+	if err == nil {
+		t.Fatal("expected an error (no telemetry), got nil")
+	}
+	if _, isAmb := err.(*ErrModelAmbiguity); isAmb {
+		t.Fatalf("selector should bypass the ambiguity guard, got %v", err)
+	}
+}
+
 // TestInvestigateHistogramFallbackOverHTTP: when the histogram queries come
 // back empty, Investigate must fall back to the pre-aggregated P95 gauges and
 // tag the evidence as pre_aggregated_gauge (not fabricate histogram stats).
@@ -386,7 +595,7 @@ func TestInvestigateHistogramFallbackOverHTTP(t *testing.T) {
 			} else {
 				series = gaugeSeries(0.8, 1.0, 1.2) // mean 1.0, p95 1.18
 			}
-		case "vllm:time_per_output_token_seconds_p95":
+		case "vllm:request_time_per_output_token_seconds_p95":
 			series = gaugeSeries(0.04, 0.04, 0.04)
 		}
 		w.Header().Set("Content-Type", "application/json")

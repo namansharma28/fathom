@@ -423,6 +423,8 @@ class SimulatedInferenceEngine:
                 "engine_version": self.engine_version,
                 "max_num_seqs_effective": self.max_num_seqs_effective,
                 # Simulated hardware counters (clearly synthetic, NOT real GPU data)
+                # vllm V1: removed swapping, avg_prompt_tokens, and arrival_rate_rps.
+                # These are retained only as simulated metrics for diagnostic context.
                 "gpu_util_percent": min(99.0, 40 + 3.5 * len(running_reqs)),
                 "gpu_mem_used_mb": 40000 + int(cache_usage * 20000),
                 "gpu_temp_c": 62.0 + 0.4 * len(running_reqs),
@@ -489,14 +491,14 @@ class SimulatedInferenceEngine:
             histogram("vllm:time_to_first_token_seconds",
                       "Histogram of TTFT in seconds",
                       self.ttft_histogram)
-            histogram("vllm:time_per_output_token_seconds",
+            histogram("vllm:request_time_per_output_token_seconds",
                       "Histogram of TPOT in seconds",
                       self.tpot_histogram)
 
             gauge("vllm:num_requests_waiting", "Simulated requests queued waiting", latest["num_requests_waiting"])
             gauge("vllm:num_requests_running", "Simulated requests currently running", latest["num_requests_running"])
-            gauge("vllm:num_requests_swapped", "Simulated requests swapped out", latest["num_requests_swapped"])
-            gauge("vllm:gpu_cache_usage_perc", "Simulated KV cache usage ratio (0-1)", round(latest["gpu_cache_usage_perc"], 4))
+            gauge("simulated:num_requests_swapped", "Simulated requests swapped out (V1 removed swapping)", latest["num_requests_swapped"])
+            gauge("vllm:kv_cache_usage_perc", "Simulated KV cache usage ratio (0-1)", round(latest["gpu_cache_usage_perc"], 4))
             lines.append(f"# HELP vllm:num_preemptions_total Simulated total request preemptions")
             lines.append(f"# TYPE vllm:num_preemptions_total counter")
             lines.append(f"vllm:num_preemptions_total{model_label} {latest['num_preemptions_total']}")
@@ -505,9 +507,9 @@ class SimulatedInferenceEngine:
             lines.append(f"# TYPE vllm:request_success_total counter")
             lines.append(f"vllm:request_success_total{model_label} {self.total_completed}")
             gauge("vllm:time_to_first_token_seconds_p95", "Simulated P95 TTFT in seconds", round(latest["ttft_p95_seconds"], 4))
-            gauge("vllm:time_per_output_token_seconds_p95", "Simulated P95 TPOT in seconds", round(latest["tpot_p95_seconds"], 4))
-            gauge("vllm:avg_prompt_tokens", "Simulated average prompt token count", round(latest["avg_prompt_tokens"], 1))
-            gauge("vllm:request_arrival_rate_rps", "Simulated request arrival rate", round(latest["arrival_rate_rps"], 3))
+            gauge("vllm:request_time_per_output_token_seconds_p95", "Simulated P95 TPOT in seconds", round(latest["tpot_p95_seconds"], 4))
+            gauge("simulated:avg_prompt_tokens", "Simulated average prompt token count (no vLLM V1 equivalent)", round(latest["avg_prompt_tokens"], 1))
+            gauge("simulated:request_arrival_rate_rps", "Simulated request arrival rate (vLLM does not expose arrival telemetry)", round(latest["arrival_rate_rps"], 3))
             gauge("simulated:gpu_utilization_percent", "SIMULATED GPU utilization (not real hardware)", latest["gpu_util_percent"])
             gauge("simulated:gpu_memory_used_mb", "SIMULATED GPU memory used MB (not real hardware)", latest["gpu_mem_used_mb"])
             gauge("simulated:gpu_temperature_celsius", "SIMULATED GPU temperature (not real hardware)", latest["gpu_temp_c"])

@@ -143,7 +143,7 @@ func (e *HypothesisEvaluator) evalQueueSaturation(deltas map[collector.SignalKey
 	if tpotOK && absF(tpotDelta.PctChangeMean) < e.AnomalyThreshold {
 		score += 0.20
 		h.Findings = append(h.Findings, Finding{
-			MetricName:   "vllm:time_per_output_token_seconds",
+			MetricName:   "vllm:request_time_per_output_token_seconds",
 			FriendlyName: tpotDelta.Friendly,
 			Observation:  fmt.Sprintf("P95 TPOT changed only %+.1f%% — decode engine healthy once requests are admitted; delay is upstream queueing.", tpotDelta.PctChangeMean),
 			Baseline:     tpotDelta.BaselineP95,
@@ -183,22 +183,31 @@ func (e *HypothesisEvaluator) evalKVCacheExhaustion(deltas map[collector.SignalK
 
 	cacheDelta, cacheOK := deltas[collector.SignalKVCacheUsage]
 	tpotDelta, tpotOK := deltas[collector.SignalTPOTP95]
-	swapDelta, swapOK := deltas[collector.SignalSwappedReqs]
-	preemptDelta, preemptOK := deltas[collector.SignalPreemptions]
 
 	score := 0.0
 
-	// Cache pressure is physically meaningful when the cache *reaches*
-	// capacity, even if the window mean is diluted by preemption cycles
-	// (each preemption releases a large block allocation, so the mean
-	// oscillates below the preempt threshold while P95 pegs at it).
-	cacheSaturated := cacheOK && (cacheDelta.IncidentMean > 0.90 || cacheDelta.IncidentP95 > 0.95)
+	// Cache pressure is physically meaningful when the cache *dwells* at
+	// capacity. Preemption cycles oscillate the usage gauge as blocks are
+	// released and reclaimed (~0.80 <-> ~0.95 per sample), so the window mean
+	// AND the P95 can both land just below absolute thresholds even while the
+	// cache has no free blocks for most of the window. The dwell probe —
+	// fraction of incident samples at/above 0.90 — measures time-at-capacity
+	// directly and is the primary saturation signal; mean/P95 remain as
+	// alternative probes for steady-state saturation (they fire when the
+	// gauge sits high uniformly, without oscillation).
+	cacheSaturated := cacheOK && (cacheDelta.IncidentMean > 0.90 ||
+		cacheDelta.IncidentP95 > 0.95 ||
+		(cacheDelta.SaturationDwell != nil && *cacheDelta.SaturationDwell >= 0.50))
 	if cacheSaturated {
 		score += 0.30
+		obs := fmt.Sprintf("KV cache pressure: mean %.1f%%, P95 %.1f%% during incident (baseline mean %.1f%%) — cache reaching capacity.", cacheDelta.IncidentMean*100, cacheDelta.IncidentP95*100, cacheDelta.BaselineMean*100)
+		if cacheDelta.SaturationDwell != nil {
+			obs = fmt.Sprintf("KV cache at/above 90%% capacity for %.0f%% of the incident window (mean %.1f%%, P95 %.1f%%; baseline mean %.1f%%) — cache pinned at capacity with preemption-cycle oscillation.", *cacheDelta.SaturationDwell*100, cacheDelta.IncidentMean*100, cacheDelta.IncidentP95*100, cacheDelta.BaselineMean*100)
+		}
 		h.Findings = append(h.Findings, Finding{
-			MetricName:   "vllm:gpu_cache_usage_perc",
+			MetricName:   "vllm:kv_cache_usage_perc",
 			FriendlyName: cacheDelta.Friendly,
-			Observation:  fmt.Sprintf("KV cache pressure: mean %.1f%%, P95 %.1f%% during incident (baseline mean %.1f%%) — cache reaching capacity.", cacheDelta.IncidentMean*100, cacheDelta.IncidentP95*100, cacheDelta.BaselineMean*100),
+			Observation:  obs,
 			Baseline:     cacheDelta.BaselineMean,
 			Incident:     cacheDelta.IncidentMean,
 			Unit:         cacheDelta.Unit,
@@ -206,43 +215,36 @@ func (e *HypothesisEvaluator) evalKVCacheExhaustion(deltas map[collector.SignalK
 		})
 	}
 
+	// Preemptions are the scheduler's own admission that KV blocks ran out:
+	// any non-trivial per-step preemption rate during the incident (vs none
+	// at baseline) is direct causal evidence, independent of gauge
+	// oscillation. Absence of preemption telemetry is not evidence either
+	// way — the finding is simply omitted.
+	if preemptDelta, ok := deltas[collector.SignalPreemptions]; ok {
+		if preemptDelta.IncidentMean > 0 && preemptDelta.IncidentMean >= preemptDelta.BaselineMean*3 {
+			score += 0.15
+			h.Findings = append(h.Findings, Finding{
+				MetricName:   "vllm:num_preemptions_total",
+				FriendlyName: preemptDelta.Friendly,
+				Observation: fmt.Sprintf("Scheduler preempted %.2f requests/step during the incident (baseline %.2f) — KV blocks exhausted, requests recomputed.",
+					preemptDelta.IncidentMean, preemptDelta.BaselineMean),
+				Baseline:  preemptDelta.BaselineMean,
+				Incident:  preemptDelta.IncidentMean,
+				Unit:      preemptDelta.Unit,
+				Relevance: Supports,
+			})
+		}
+	}
+
 	if tpotOK && tpotDelta.PctChangeP95 > e.AnomalyThreshold {
 		score += 0.30
 		h.Findings = append(h.Findings, Finding{
-			MetricName:   "vllm:time_per_output_token_seconds",
+			MetricName:   "vllm:request_time_per_output_token_seconds",
 			FriendlyName: tpotDelta.Friendly,
 			Observation:  fmt.Sprintf("P95 TPOT rose from %.4fs to %.4fs (%+.1f%%) — decode throughput degraded.", tpotDelta.BaselineP95, tpotDelta.IncidentP95, tpotDelta.PctChangeP95),
 			Baseline:     tpotDelta.BaselineP95,
 			Incident:     tpotDelta.IncidentP95,
 			Unit:         tpotDelta.Unit,
-			Relevance:    Supports,
-		})
-	}
-
-	if swapOK && swapDelta.IncidentMean > 0.1 {
-		score += 0.20
-		h.Findings = append(h.Findings, Finding{
-			MetricName:   "vllm:num_requests_swapped",
-			FriendlyName: swapDelta.Friendly,
-			Observation:  fmt.Sprintf("Swapped requests averaged %.2f (baseline %.2f) — KV blocks offloaded under memory pressure.", swapDelta.IncidentMean, swapDelta.BaselineMean),
-			Baseline:     swapDelta.BaselineMean,
-			Incident:     swapDelta.IncidentMean,
-			Unit:         swapDelta.Unit,
-			Relevance:    Supports,
-		})
-	}
-
-	// Preemption signal was converted to per-step deltas at collection, so
-	// IncidentMean > 0 means preemptions actually occurred during the window.
-	if preemptOK && preemptDelta.IncidentMean > 0 {
-		score += 0.15
-		h.Findings = append(h.Findings, Finding{
-			MetricName:   "vllm:num_preemptions_total",
-			FriendlyName: preemptDelta.Friendly,
-			Observation:  fmt.Sprintf("Preemptions occurred during the incident window (avg %.2f per step; baseline avg %.2f).", preemptDelta.IncidentMean, preemptDelta.BaselineMean),
-			Baseline:     preemptDelta.BaselineMean,
-			Incident:     preemptDelta.IncidentMean,
-			Unit:         preemptDelta.Unit,
 			Relevance:    Supports,
 		})
 	}
@@ -271,27 +273,13 @@ func (e *HypothesisEvaluator) evalPromptPrefillDelay(deltas map[collector.Signal
 	h := Hypothesis{Name: "Large Prompt Prefill Delay", Description: "TTFT rises because incoming prompts are much larger, extending prefill compute, not because of queueing."}
 
 	ttftDelta, ttftOK := deltas[collector.SignalTTFTP95]
-	promptDelta, promptOK := deltas[collector.SignalAvgPromptTokens]
 	queueDelta, queueOK := deltas[collector.SignalQueueDepth]
 
-	if !ttftOK || !promptOK {
+	if !ttftOK {
 		return h
 	}
 
 	score := 0.0
-
-	if promptDelta.PctChangeMean > e.AnomalyThreshold {
-		score += 0.40
-		h.Findings = append(h.Findings, Finding{
-			MetricName:   "vllm:avg_prompt_tokens",
-			FriendlyName: promptDelta.Friendly,
-			Observation:  fmt.Sprintf("Average prompt tokens rose from %.0f to %.0f (%+.1f%%) — larger prefill workload.", promptDelta.BaselineMean, promptDelta.IncidentMean, promptDelta.PctChangeMean),
-			Baseline:     promptDelta.BaselineMean,
-			Incident:     promptDelta.IncidentMean,
-			Unit:         promptDelta.Unit,
-			Relevance:    Supports,
-		})
-	}
 
 	if ttftDelta.PctChangeP95 > e.AnomalyThreshold {
 		score += 0.30
@@ -306,12 +294,12 @@ func (e *HypothesisEvaluator) evalPromptPrefillDelay(deltas map[collector.Signal
 		})
 	}
 
-	// Refutation: if queue is flat, classic queue saturation is unlikely.
-	if queueOK && queueDelta.PctChangeMean < e.AnomalyThreshold {
+	// Supporting: if queue depth is flat, prefill extension (not queueing) is the likelier cause.
+	if queueOK && absF(queueDelta.PctChangeMean) < e.AnomalyThreshold {
 		h.Findings = append(h.Findings, Finding{
 			MetricName:   "vllm:num_requests_waiting",
 			FriendlyName: queueDelta.Friendly,
-			Observation:  fmt.Sprintf("Queue depth changed only %+.1f%% — saturation-based queueing is unlikely.", queueDelta.PctChangeMean),
+			Observation:  fmt.Sprintf("Queue depth changed only %+.1f%% — prefill extension rather than queueing likely.", queueDelta.PctChangeMean),
 			Baseline:     queueDelta.BaselineMean,
 			Incident:     queueDelta.IncidentMean,
 			Unit:         queueDelta.Unit,
@@ -331,7 +319,6 @@ func (e *HypothesisEvaluator) evalConfigRegression(deltas map[collector.SignalKe
 	h := Hypothesis{Name: "Serving Configuration Regression", Description: "A recent deployment or config change reduced engine capacity under unchanged traffic."}
 
 	ttftDelta, ttftOK := deltas[collector.SignalTTFTP95]
-	arrivalDelta, arrivalOK := deltas[collector.SignalArrivalRate]
 	runningDelta, runningOK := deltas[collector.SignalRunningReqs]
 
 	if !ttftOK {
@@ -353,18 +340,24 @@ func (e *HypothesisEvaluator) evalConfigRegression(deltas map[collector.SignalKe
 		})
 	}
 
-	// Refute traffic surge: flat arrival rate means external demand did not change.
-	if arrivalOK && absF(arrivalDelta.PctChangeMean) < 20 {
-		score += 0.25
-		h.Findings = append(h.Findings, Finding{
-			MetricName:   "vllm:request_arrival_rate_rps",
-			FriendlyName: arrivalDelta.Friendly,
-			Observation:  fmt.Sprintf("Request arrival rate changed only %+.1f%% — external traffic surge ruled out.", arrivalDelta.PctChangeMean),
-			Baseline:     arrivalDelta.BaselineMean,
-			Incident:     arrivalDelta.IncidentMean,
-			Unit:         arrivalDelta.Unit,
-			Relevance:    Supports,
-		})
+	// Refute a traffic surge using completed-request throughput: if the
+	// completed-request rate is roughly flat while latency rose, external
+	// demand likely did not change. (Completion rate is NOT arrival rate —
+	// this only weakens the surge hypothesis; it is never reported as one.)
+	if compDelta, ok := deltas[collector.SignalCompletedReqs]; ok {
+		// Per-step delta series: stable traffic keeps step deltas similar.
+		if absF(compDelta.PctChangeMean) < 20 {
+			score += 0.20
+			h.Findings = append(h.Findings, Finding{
+				MetricName:   "vllm:request_success_total",
+				FriendlyName: compDelta.Friendly,
+				Observation:  fmt.Sprintf("Completed-request rate changed only %+.1f%% — external traffic surge unlikely.", compDelta.PctChangeMean),
+				Baseline:     compDelta.BaselineMean,
+				Incident:     compDelta.IncidentMean,
+				Unit:         compDelta.Unit,
+				Relevance:    Supports,
+			})
+		}
 	}
 
 	if runningOK && runningDelta.IncidentMean < runningDelta.BaselineMean*0.8 {
@@ -433,12 +426,13 @@ func (e *HypothesisEvaluator) verificationFor(best Hypothesis) []string {
 		}
 	case "KV Cache Exhaustion & Request Preemption":
 		return []string{
-			"Confirm vllm:num_requests_swapped returns to 0.",
-			"Confirm vllm:num_preemptions_total stops advancing.",
+			"Confirm vllm:kv_cache_usage_perc drops back below the saturation threshold after mitigation.",
+			"Confirm the scheduler preemption counter (vllm:num_preemptions, scraped as vllm:num_preemptions_total) stops advancing.",
+			"Confirm P95 TPOT recovers once cache pressure clears.",
 		}
 	case "Large Prompt Prefill Delay":
 		return []string{
-			"Confirm avg_prompt_tokens returns to baseline distribution.",
+			"Confirm the vllm:request_prompt_tokens histogram returns to its baseline distribution.",
 			"Confirm TTFT recovers for typical prompt sizes.",
 		}
 	case "Serving Configuration Regression":

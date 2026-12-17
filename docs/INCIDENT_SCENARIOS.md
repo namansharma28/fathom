@@ -32,8 +32,8 @@ A sudden surge in concurrent requests (or a drop in available engine replicas) e
   vllm:time_to_first_token_seconds (P95)      0.15s           1.85s               +1133% (DEGRADED)
   vllm:num_requests_waiting                   0.2 reqs        38.5 reqs           +19150% (SPIKE)
   vllm:num_requests_running                   16.0 reqs       16.0 reqs (MAX)     0% (SATURATED)
-  vllm:gpu_cache_usage_perc                   42%             88%                 +109%
-  vllm:time_per_output_token_seconds (P95)    0.025s          0.028s              +12% (NORMAL)
+  vllm:kv_cache_usage_perc                    42%             88%                 +109%
+  vllm:request_time_per_output_token_seconds (P95) 0.025s    0.028s              +12% (NORMAL)
   DCGM_FI_DEV_GPU_UTIL                        85%             98%                 +15%
 ```
 
@@ -43,8 +43,8 @@ A sudden surge in concurrent requests (or a drop in available engine replicas) e
 * **Core Evidence**:
   1. `vllm:num_requests_waiting` spiked from 0.2 to 38.5 while `vllm:num_requests_running` hit max capacity (16.0).
   2. `vllm:time_to_first_token_seconds` increased by 1133%, directly matching the queue duration increase.
-  3. `vllm:time_per_output_token_seconds` remained near baseline (+12%), confirming that the decode engine itself was not bottlenecked once execution started.
-* **Refuted Alternative**: *Large Prompt Prefill Delay* — Refuted because average `request_prompt_tokens` did not increase during the incident window.
+  3. `vllm:request_time_per_output_token_seconds` remained near baseline (+12%), confirming that the decode engine itself was not bottlenecked once execution started.
+* **Refuted Alternative**: *Large Prompt Prefill Delay* — Refuted because the request prompt-token distribution did not increase during the incident window.
 
 ### 2.4 Resolution Verification
 * Scale inference pod replicas or reduce upstream request rate until `vllm:num_requests_waiting` drops back below 1.0.
@@ -61,25 +61,32 @@ Requests with long contexts or high output token generation fill the GPU's KV ca
 ```
   Metric Signal                               Baseline        Incident Period     Delta
   --------------------------------------------------------------------------------------
-  vllm:time_per_output_token_seconds (P95)    0.022s          0.145s              +559% (DEGRADED)
-  vllm:gpu_cache_usage_perc                   65%             98.5%               +51% (CRITICAL)
-  vllm:num_requests_swapped                   0.0 reqs        12.4 reqs           +1240% (SPIKE)
+  vllm:request_time_per_output_token_seconds (P95) 0.022s    0.145s              +559% (DEGRADED)
+  vllm:kv_cache_usage_perc                    65%             98.5%               +51% (CRITICAL)
   vllm:num_preemptions_total                  0               48                  +48 (EVIDENCE)
   vllm:num_requests_waiting                   0.5 reqs        2.1 reqs            +320%
   vllm:time_to_first_token_seconds (P95)      0.18s           0.24s               +33% (MINOR)
 ```
 
+> **vLLM V1 note**: vLLM V1 removed the V0 `vllm:num_requests_swapped` gauge
+> (the scheduler preempts and recomputes instead of swapping to CPU RAM). The
+> KV-exhaustion evidence chain is therefore carried by
+> `vllm:num_preemptions_total` (monotonic counter) plus
+> `vllm:kv_cache_usage_perc` and the TPOT histogram. The Fathom simulator
+> exposes `simulated:num_requests_swapped` under the `simulated:` namespace
+> for backward-compatible demonstration only.
+
 ### 3.3 Diagnosis Output
 * **Primary Cause**: `KV Cache Memory Exhaustion & Request Preemption`
 * **Confidence Level**: `HIGH`
 * **Core Evidence**:
-  1. `vllm:gpu_cache_usage_perc` reached 98.5% capacity.
-  2. `vllm:num_requests_swapped` rose from 0 to 12.4 requests, and 48 request preemptions occurred.
-  3. `vllm:time_per_output_token_seconds` (ITL) degraded by 559% due to CPU-GPU memory swapping overhead.
+  1. `vllm:kv_cache_usage_perc` reached 98.5% capacity (or dwelled at/above 90% for the majority of the incident window under preemption-cycle oscillation).
+  2. `vllm:num_preemptions_total` advanced by 48 during the incident window (requests preempted/recomputed due to KV block exhaustion).
+  3. `vllm:request_time_per_output_token_seconds` (TPOT) degraded by 559% due to preemption and recompute overhead.
 * **Refuted Alternative**: *GPU Compute Hardware Throttling* — Refuted because `DCGM_FI_DEV_GPU_TEMP` was normal (64°C) and no clock throttle flags were present.
 
 ### 3.4 Resolution Verification
-* Increase `gpu_memory_utilization` parameter (if VRAM headroom exists), enable prefix caching, or lower `max_num_seqs`. Verify that `num_requests_swapped` drops to 0.
+* Increase `gpu_memory_utilization` parameter (if VRAM headroom exists), enable prefix caching, or lower `max_num_seqs`. Verify that `vllm:num_preemptions_total` stops advancing.
 
 ---
 
@@ -94,7 +101,7 @@ A deployment configuration change (e.g., updating the serving container image or
   Metric Signal                               Baseline        Incident Period     Delta
   --------------------------------------------------------------------------------------
   vllm:time_to_first_token_seconds (P95)      0.14s           0.82s               +485% (DEGRADED)
-  vllm:gpu_cache_usage_perc                   55%             94%                 +70% (ELEVATED)
+  vllm:kv_cache_usage_perc                    55%             94%                 +70% (ELEVATED)
   Kubernetes Pod Deployment Event Timestamp   --              2026-12-12T01:05Z   CORRELATED
   http_requests_total (Arrival Rate)          45 req/s        44 req/s            -2% (UNCHANGED)
 ```

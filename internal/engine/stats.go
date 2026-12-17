@@ -41,7 +41,22 @@ type WindowStats struct {
 	End             time.Time           `json:"window_end"`
 	PreAggregated   bool                `json:"pre_aggregated,omitempty"`   // true if underlying signal was step P95 gauge
 	HistogramSource bool                `json:"histogram_source,omitempty"` // true if calculated from histogram buckets
+
+	// SaturationDwell is the fraction (0..1) of window samples at or above a
+	// signal-specific saturation threshold, or nil when the signal has no
+	// meaningful capacity notion (or no samples). For KV cache usage (a 0-1
+	// ratio) the threshold is 0.90: dwell time at/near capacity is the
+	// physically meaningful saturation measure, because preemption cycles
+	// oscillate the gauge as blocks are released and reclaimed — the mean and
+	// P95 both land below absolute thresholds even when the cache is pinned
+	// for most of the window.
+	SaturationDwell *float64 `json:"saturation_dwell,omitempty"`
 }
+
+// kvSaturationThreshold is the KV cache usage ratio at/above which the
+// scheduler has effectively no free blocks to allocate (real vLLM preempts
+// and recompute in this region; the simulator swaps in only below 0.92).
+const kvSaturationThreshold = 0.90
 
 // ComputeStats derives summary statistics for a signal series.
 func ComputeStats(series collector.SignalSeries, start, end time.Time) WindowStats {
@@ -85,7 +100,33 @@ func ComputeStats(series collector.SignalSeries, start, end time.Time) WindowSta
 	stdDev := math.Sqrt(variance / float64(len(vals)))
 	stats.StdDev = &stdDev
 
+	stats.SaturationDwell = saturationDwell(series.Key, vals)
+
 	return stats
+}
+
+// saturationDwell computes the fraction of samples at/above the signal's
+// capacity threshold. Only signals with a bounded 0..1 capacity-ratio
+// semantics participate; everything else returns nil (unknown, omitted).
+func saturationDwell(key collector.SignalKey, sortedVals []float64) *float64 {
+	var threshold float64
+	switch key {
+	case collector.SignalKVCacheUsage:
+		threshold = kvSaturationThreshold
+	default:
+		return nil
+	}
+	if len(sortedVals) == 0 {
+		return nil
+	}
+	atOrAbove := 0
+	for _, v := range sortedVals {
+		if v >= threshold {
+			atOrAbove++
+		}
+	}
+	frac := float64(atOrAbove) / float64(len(sortedVals))
+	return &frac
 }
 
 // ComputeHistogramStats derives WindowStats from a classic Prometheus HistogramResult.
@@ -168,6 +209,11 @@ type DeltaCompare struct {
 	PctChangeMean float64             `json:"pct_change_mean"`
 	PctChangeP95  float64             `json:"pct_change_p95"`
 	ZScore        *float64            `json:"z_score"` // incident mean deviation vs baseline distribution
+	// SaturationDwell is the incident-window fraction of samples at/above the
+	// signal's capacity threshold (KV cache: ratio >= 0.90), nil when the
+	// signal has no capacity semantics. Exposed so evidence consumers can see
+	// dwell-time-at-capacity directly.
+	SaturationDwell *float64 `json:"saturation_dwell,omitempty"`
 	// StatSource discloses how the P95 values were derived so evidence
 	// consumers can weigh them accordingly: "histogram_buckets" (whole-window
 	// observation-level quantiles from Prometheus histogram counters) or
@@ -202,6 +248,8 @@ func CompareWindows(baseline, incident WindowStats) DeltaCompare {
 		z := (incident.Mean - baseline.Mean) / *baseline.StdDev
 		cmp.ZScore = &z
 	}
+
+	cmp.SaturationDwell = incident.SaturationDwell
 
 	if incident.HistogramSource && baseline.HistogramSource {
 		cmp.StatSource = "histogram_buckets"

@@ -5,6 +5,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/grafene/fathom/internal/collector"
@@ -22,6 +23,22 @@ func NewInvestigator(client *collector.PromClient, anomalyThreshold float64) *In
 		client:    client,
 		evaluator: &HypothesisEvaluator{AnomalyThreshold: anomalyThreshold},
 	}
+}
+
+// ErrModelAmbiguity marks investigations that cannot proceed because a
+// multi-model deployment is visible in Prometheus and no single model is
+// configured (VLLM_MODEL). The message is actionable: it lists the models
+// found and the exact configuration to set.
+type ErrModelAmbiguity struct {
+	Models []string
+}
+
+func (e *ErrModelAmbiguity) Error() string {
+	return fmt.Sprintf(
+		"multiple vLLM models are being served (%s) and no model is configured. "+
+			"Set VLLM_MODEL=<model> (or add model selector to the request) and retry; "+
+			"Fathom will not average unrelated models into one investigation.",
+		strings.Join(e.Models, ", "))
 }
 
 // Request describes an investigation to execute.
@@ -47,6 +64,23 @@ func (inv *Investigator) Investigate(ctx context.Context, req Request) (*Result,
 	if !req.EndTime.After(req.StartTime) {
 		return nil, fmt.Errorf("incident window end must be after start")
 	}
+
+	// Multi-model guard: if the deployment serves several models and no model
+	// selector is configured, refuse to average unrelated models' telemetry
+	// into one investigation. Return an actionable configuration error.
+	if inv.client.ModelSelector() == "" {
+		models, err := inv.client.DiscoverModels(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			// Discovery failure must not block investigations on
+			// single-model deployments; proceed unscoped.
+		} else if len(models) > 1 {
+			return nil, &ErrModelAmbiguity{Models: models}
+		}
+	}
+
 	windowDur := req.EndTime.Sub(req.StartTime)
 	baselineStart := req.StartTime.Add(-windowDur)
 	baselineEnd := req.StartTime
@@ -56,11 +90,9 @@ func (inv *Investigator) Investigate(ctx context.Context, req Request) (*Result,
 		collector.SignalTPOTP95,
 		collector.SignalQueueDepth,
 		collector.SignalRunningReqs,
-		collector.SignalSwappedReqs,
 		collector.SignalKVCacheUsage,
+		collector.SignalCompletedReqs,
 		collector.SignalPreemptions,
-		collector.SignalAvgPromptTokens,
-		collector.SignalArrivalRate,
 		collector.SignalGPUUtil,
 		collector.SignalGPUMemUsed,
 		collector.SignalGPUTemp,

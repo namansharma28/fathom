@@ -22,6 +22,14 @@ func main() {
 	cfg := config.Load()
 
 	prom := collector.NewPromClient(cfg.PrometheusURL)
+	// Optional model scoping: when VLLM_MODEL is set, all Prometheus queries
+	// are restricted to that model's series. The collector auto-detects the
+	// model-identity label the backend actually uses (`model_name` on real
+	// vLLM, `model` on the simulator) and applies the matcher to it.
+	if cfg.ModelSelector != "" {
+		prom.SetModelSelector(cfg.ModelSelector)
+		log.Printf("model selector configured: %s", cfg.ModelSelector)
+	}
 	inv := engine.NewInvestigator(prom, cfg.AnomalyThreshold)
 
 	// PostgreSQL is optional at boot: the API still serves investigations

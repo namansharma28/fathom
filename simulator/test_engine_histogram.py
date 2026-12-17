@@ -27,7 +27,7 @@ import pytest
 from engine import LATENCY_BUCKETS, SimulatedInferenceEngine
 
 TTFT_BASE = "vllm:time_to_first_token_seconds"
-TPOT_BASE = "vllm:time_per_output_token_seconds"
+TPOT_BASE = "vllm:request_time_per_output_token_seconds"
 
 
 # ---------------------------------------------------------------------------

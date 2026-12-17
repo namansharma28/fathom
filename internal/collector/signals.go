@@ -10,19 +10,16 @@ import "time"
 type SignalKey string
 
 const (
-	SignalTTFTP95         SignalKey = "ttft_p95_seconds"
-	SignalTPOTP95         SignalKey = "tpot_p95_seconds"
-	SignalQueueDepth      SignalKey = "num_requests_waiting"
-	SignalRunningReqs     SignalKey = "num_requests_running"
-	SignalSwappedReqs     SignalKey = "num_requests_swapped"
-	SignalKVCacheUsage    SignalKey = "gpu_cache_usage_perc"
-	SignalPreemptions     SignalKey = "num_preemptions_total"
-	SignalCompletedReqs   SignalKey = "request_success_total"
-	SignalAvgPromptTokens SignalKey = "avg_prompt_tokens"
-	SignalArrivalRate     SignalKey = "request_arrival_rate_rps"
-	SignalGPUUtil         SignalKey = "gpu_util_percent"
-	SignalGPUMemUsed      SignalKey = "gpu_mem_used_mb"
-	SignalGPUTemp         SignalKey = "gpu_temp_celsius"
+	SignalTTFTP95       SignalKey = "ttft_p95_seconds"
+	SignalTPOTP95       SignalKey = "tpot_p95_seconds"
+	SignalQueueDepth    SignalKey = "num_requests_waiting"
+	SignalRunningReqs   SignalKey = "num_requests_running"
+	SignalCompletedReqs SignalKey = "request_success_total"
+	SignalPreemptions   SignalKey = "num_preemptions_total"
+	SignalKVCacheUsage  SignalKey = "kv_cache_usage_perc"
+	SignalGPUUtil       SignalKey = "gpu_util_percent"
+	SignalGPUMemUsed    SignalKey = "gpu_mem_used_mb"
+	SignalGPUTemp       SignalKey = "gpu_temp_celsius"
 )
 
 // Signal describes a single telemetry signal: its PromQL query and units.
@@ -64,11 +61,11 @@ var signals = map[SignalKey]Signal{
 	},
 	SignalTPOTP95: {
 		Key:           SignalTPOTP95,
-		PromQL:        `vllm:time_per_output_token_seconds_p95`,
+		PromQL:        `vllm:request_time_per_output_token_seconds_p95`,
 		Unit:          "seconds",
 		Friendly:      "Time per Output Token (P95)",
 		PreAggregated: true,
-		HistogramBase: `vllm:time_per_output_token_seconds`,
+		HistogramBase: `vllm:request_time_per_output_token_seconds`,
 	},
 	SignalQueueDepth: {
 		Key:      SignalQueueDepth,
@@ -82,25 +79,6 @@ var signals = map[SignalKey]Signal{
 		Unit:     "requests",
 		Friendly: "Running Requests",
 	},
-	SignalSwappedReqs: {
-		Key:      SignalSwappedReqs,
-		PromQL:   `vllm:num_requests_swapped`,
-		Unit:     "requests",
-		Friendly: "Swapped Requests",
-	},
-	SignalKVCacheUsage: {
-		Key:      SignalKVCacheUsage,
-		PromQL:   `vllm:gpu_cache_usage_perc`,
-		Unit:     "ratio",
-		Friendly: "KV Cache Usage",
-	},
-	SignalPreemptions: {
-		Key:      SignalPreemptions,
-		PromQL:   `vllm:num_preemptions_total`,
-		Unit:     "count",
-		Friendly: "Request Preemptions",
-		Counter:  true,
-	},
 	SignalCompletedReqs: {
 		Key:      SignalCompletedReqs,
 		PromQL:   `vllm:request_success_total`,
@@ -108,17 +86,25 @@ var signals = map[SignalKey]Signal{
 		Friendly: "Completed Requests",
 		Counter:  true,
 	},
-	SignalAvgPromptTokens: {
-		Key:      SignalAvgPromptTokens,
-		PromQL:   `vllm:avg_prompt_tokens`,
-		Unit:     "tokens",
-		Friendly: "Average Prompt Tokens",
+	SignalKVCacheUsage: {
+		Key:      SignalKVCacheUsage,
+		PromQL:   `vllm:kv_cache_usage_perc`,
+		Unit:     "ratio",
+		Friendly: "KV Cache Usage",
 	},
-	SignalArrivalRate: {
-		Key:      SignalArrivalRate,
-		PromQL:   `vllm:request_arrival_rate_rps`,
-		Unit:     "req/s",
-		Friendly: "Request Arrival Rate",
+	SignalPreemptions: {
+		// vLLM V1 exposes vllm:num_preemptions_total as a monotonic counter
+		// (name derived from vLLM V1 metric declarations; the _total suffix
+		// follows the Prometheus exposition convention for counters; not
+		// yet verified against a live vLLM endpoint). The scheduler
+		// increments it on every preemption/recompute. Window statistics
+		// use per-step counter deltas, so the value is preemptions
+		// observed per step.
+		Key:      SignalPreemptions,
+		PromQL:   `vllm:num_preemptions_total`,
+		Unit:     "preemptions/step",
+		Friendly: "Request Preemptions",
+		Counter:  true,
 	},
 	SignalGPUUtil: {
 		Key:      SignalGPUUtil,

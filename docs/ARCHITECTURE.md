@@ -103,7 +103,7 @@ fathom/
    3. Evaluate Diagnostic Hypotheses (Rule Engine)
       - Hypothesis A: Request Queue Saturation (TTFT ↑ + Queue Depth ↑)
       - Hypothesis B: Large Prompt Prefill Delay (TTFT ↑ + Prompt Tokens ↑ + Queue Depth ≈ 0)
-      - Hypothesis C: KV Cache Exhaustion (TPOT ↑ + Swapped Requests ↑ + KV Cache > 95%)
+      - Hypothesis C: KV Cache Exhaustion (TPOT ↑ + Preemptions ↑ + KV Cache > 95%)
               │
               ▼
    4. Correlate Evidence & Rank Confidence
