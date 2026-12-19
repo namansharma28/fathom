@@ -1,0 +1,178 @@
+{
+  "timestamp": "2026-12-18T22:41:22.663378577+05:30",
+  "simulator_version": "0.1.0",
+  "total_trials": 30,
+  "scenario_metrics": {
+    "healthy": {
+      "fault_type": "healthy",
+      "trials": 0,
+      "completed_trials": 0,
+      "error_trials": 0,
+      "completion_rate": 0,
+      "detected_tp": 0,
+      "detected_fp": 0,
+      "detected_tn": 0,
+      "detected_fn": 0,
+      "detected_precision": 0,
+      "detected_recall": 0,
+      "detected_f1": 0,
+      "classified_tp": 0,
+      "classified_fp": 0,
+      "classified_fn": 0,
+      "classified_precision": 0,
+      "classified_recall": 0,
+      "classified_f1": 0,
+      "top1_accuracy": 0,
+      "top3_accuracy": 0,
+      "mean_detection_delay_ms": 0,
+      "median_detection_delay_ms": 0,
+      "p95_detection_delay_ms": 0,
+      "confidence_distribution": {
+        "HIGH": 0,
+        "LOW": 0,
+        "MEDIUM": 0
+      },
+      "calibration_curve": null
+    },
+    "partial_kv_preemption": {
+      "fault_type": "partial_kv_preemption",
+      "trials": 30,
+      "completed_trials": 30,
+      "error_trials": 0,
+      "completion_rate": 1,
+      "detected_tp": 30,
+      "detected_fp": 0,
+      "detected_tn": 0,
+      "detected_fn": 0,
+      "detected_precision": 1,
+      "detected_recall": 1,
+      "detected_f1": 1,
+      "classified_tp": 4,
+      "classified_fp": 26,
+      "classified_fn": 0,
+      "classified_precision": 0.13333333333333333,
+      "classified_recall": 1,
+      "classified_f1": 0.23529411764705882,
+      "top1_accuracy": 0.13333333333333333,
+      "top3_accuracy": 1,
+      "mean_detection_delay_ms": 3179674025,
+      "median_detection_delay_ms": 3047475119,
+      "p95_detection_delay_ms": 4051102273,
+      "confidence_distribution": {
+        "HIGH": 0,
+        "LOW": 30,
+        "MEDIUM": 0
+      },
+      "calibration_curve": [
+        {
+          "confidence_tier": "LOW",
+          "predicted_probability": 0.25,
+          "empirical_accuracy": 1,
+          "count": 30
+        }
+      ]
+    }
+  },
+  "overall_metrics": {
+    "macro_detected_precision": 1,
+    "macro_detected_recall": 1,
+    "macro_detected_f1": 1,
+    "micro_detected_precision": 1,
+    "micro_detected_recall": 1,
+    "micro_detected_f1": 1,
+    "macro_classified_precision": 0.13333333333333333,
+    "macro_classified_recall": 1,
+    "macro_classified_f1": 0.23529411764705882,
+    "micro_classified_precision": 0.13333333333333333,
+    "micro_classified_recall": 1,
+    "micro_classified_f1": 0.23529411764705882,
+    "overall_top1_accuracy": 0.13333333333333333,
+    "overall_top3_accuracy": 1,
+    "false_positive_rate_healthy": 0
+  },
+  "confusion_matrix": {
+    "labels": [
+      "Inference Request Queue Saturation",
+      "KV Cache Exhaustion \u0026 Request Preemption",
+      "Large Prompt Prefill Delay",
+      "No Incident",
+      "Serving Configuration Regression"
+    ],
+    "matrices": {
+      "healthy": [
+        [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      ],
+      "partial_kv_preemption": [
+        [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          18,
+          4,
+          0,
+          0,
+          8
+        ],
+        [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      ]
+    }
+  }
+}

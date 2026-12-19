@@ -66,7 +66,8 @@ def metrics():
     return engine.prometheus_metrics()
 
 
-VALID_FAULTS = {"queue_spike", "kv_exhaustion", "config_regression", "prompt_burst", "reset"}
+VALID_FAULTS = {"queue_spike", "kv_exhaustion", "config_regression", "prompt_burst", "reset",
+                "combined_kv_queue", "partial_kv_preemption"}
 
 
 @app.post("/faults/{fault_type}")
@@ -80,5 +81,28 @@ def inject_fault(fault_type: str, body: Optional[dict] = None):
         "status": "injected",
         "fault_type": fault_type,
         "params": params,
+        # Echo the engine-generated fault ID so the trial runner can verify
+        # against GET /eval/status after injection. "" for reset.
+        "fault_id": engine._active_fault_id,
         "note": "Fault is SIMULATED. Telemetry from this endpoint is not real GPU data.",
     }
+
+
+@app.get("/eval/status")
+def eval_status():
+    """Evaluation ground truth endpoint.
+
+    This endpoint is ISOLATED from the Prometheus metrics endpoint and
+    all collector-accessible interfaces. It provides ground truth for
+    evaluation purposes ONLY and never leaks fault_type, expected_diagnosis,
+    fault_id, or evaluation labels into Prometheus exposition.
+
+    Returns:
+        JSON with active_fault_id, active_fault_type, injected_at, params
+    """
+    return engine.eval_status()
+
+
+@app.get("/version")
+def version():
+    return {"version": "0.1.0", "simulated": True}

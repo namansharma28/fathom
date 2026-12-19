@@ -146,6 +146,14 @@ class SimulatedInferenceEngine:
         self.history: List[Dict] = []
         self.history_max = 600
 
+        # EVALUATION GROUND TRUTH (isolated from collector/investigation engine)
+        # These fields are NEVER exposed via Prometheus metrics or any
+        # collector-accessible endpoint. They are ONLY served via /eval/status.
+        self._active_fault_id: str = ""
+        self._active_fault_type: str = ""
+        self._fault_injected_at: float = 0.0
+        self._fault_params: Dict = {}
+
     # ------------------------------------------------------------------
     # KV cache accounting (running requests occupy blocks; swapped
     # requests have been offloaded and occupy none)
@@ -199,6 +207,18 @@ class SimulatedInferenceEngine:
         with self.lock:
             fault_type = fault.get("type")
 
+            # Record ground truth for evaluation (only for non-reset faults)
+            if fault_type and fault_type != "reset":
+                self._active_fault_id = f"fault-{int(time.time()*1000)}-{random.randint(1000,9999)}"
+                self._active_fault_type = fault_type
+                self._fault_injected_at = time.time()
+                self._fault_params = {k: v for k, v in fault.items() if k != "type"}
+            elif fault_type == "reset":
+                self._active_fault_id = ""
+                self._active_fault_type = ""
+                self._fault_injected_at = 0.0
+                self._fault_params = {}
+
             if fault_type == "queue_spike":
                 # Scenario A: surge of concurrent requests saturating admission.
                 # One-shot burst + optional sustained elevated-arrival phase so
@@ -251,6 +271,46 @@ class SimulatedInferenceEngine:
                 # cutting to 2 forces queueing + reduced admission.
                 self.max_num_seqs_effective = max(2, self.max_num_seqs // 16)
                 self.engine_version = "v0.4.3-regressed"
+
+            elif fault_type == "combined_kv_queue":
+                # Holdout scenario: combined KV cache pressure + queue surge
+                # Not used during development, only for holdout evaluation
+                for _ in range(fault.get("surge_requests", 20)):
+                    self._record_arrival(
+                        random.randint(180, 400),
+                        random.randint(80, 200),
+                    )
+                count = fault.get("long_context_requests", 8)
+                for _ in range(count):
+                    self._record_arrival(
+                        random.randint(3000, 5000),
+                        random.randint(400, 700),
+                        long_context=True,
+                    )
+                if fault.get("sustain_seconds", 120) > 0:
+                    self.sustained_arrivals = {
+                        "rps": float(fault.get("sustain_rps", 10.0)),
+                        "until": time.time() + float(fault.get("sustain_seconds", 120)),
+                    }
+                    self.long_context_until = time.time() + float(fault.get("sustain_seconds", 120))
+                    self.long_context_rps = float(fault.get("sustain_rps", 10.0))
+                    self._next_long_context_at = time.time()
+
+            elif fault_type == "partial_kv_preemption":
+                # Holdout scenario: partial KV cache exhaustion with lower preemption rate
+                count = fault.get("long_context_requests", 10)
+                for _ in range(count):
+                    self._record_arrival(
+                        random.randint(3000, 5000),
+                        random.randint(400, 700),
+                        long_context=True,
+                    )
+                if fault.get("sustain_seconds", 120) > 0:
+                    self.long_context_until = time.time() + float(
+                        fault.get("sustain_seconds", 120)
+                    )
+                    self.long_context_rps = float(fault.get("sustain_rps", 0.3))
+                    self._next_long_context_at = time.time()
 
             elif fault_type == "reset":
                 # Clear all active faults and restore factory state so each
@@ -516,3 +576,20 @@ class SimulatedInferenceEngine:
 
             lines.append(f"fathom_simulator_engine_version_info{model_label} 1")
             return "\n".join(lines) + "\n"
+
+    # ------------------------------------------------------------------
+    # Evaluation ground truth endpoint (NOT exposed via Prometheus)
+    # ------------------------------------------------------------------
+    def eval_status(self) -> Dict:
+        """Return evaluation ground truth. This endpoint is isolated from
+        the Prometheus metrics and collector-accessible interfaces.
+        The fault_type, expected_diagnosis, fault_id, and evaluation
+        labels NEVER leak into Prometheus exposition.
+        """
+        with self.lock:
+            return {
+                "active_fault_id": self._active_fault_id,
+                "active_fault_type": self._active_fault_type,
+                "injected_at": self._fault_injected_at if self._fault_injected_at > 0 else None,
+                "params": self._fault_params,
+            }
