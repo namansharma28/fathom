@@ -323,6 +323,311 @@ func TestEvaluatorFiresOnHistogramDeltas(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------
+// Phase 4C.2: two-stage detection gate + abstention
+// ---------------------------------------------------------------------
+
+// f64 returns a *float64 for v (test helper for ZScore fields).
+func f64(v float64) *float64 { return &v }
+
+// gateEvaluator builds an evaluator with the Phase 4C.2 default gate knobs
+// (Z-score 2.0, abstention margin 0.10, 50% anomaly threshold).
+func gateEvaluator() *HypothesisEvaluator {
+	return &HypothesisEvaluator{AnomalyThreshold: 50, ZScoreThreshold: 2.0, AbstentionMargin: f64(0.10)}
+}
+
+// TestGateNoIncident: quiet telemetry (nothing above the borderline bands)
+// must yield NO_INCIDENT and must not run root-cause selection as though an
+// incident were present. Missing signals are skipped, not counted as healthy.
+func TestGateNoIncident(t *testing.T) {
+	deltas := map[collector.SignalKey]DeltaCompare{
+		collector.SignalTTFTP95:      {Key: collector.SignalTTFTP95, ZScore: f64(0.3), PctChangeP95: 5, Unit: "seconds"},
+		collector.SignalTPOTP95:      {Key: collector.SignalTPOTP95, ZScore: f64(-0.2), PctChangeP95: -3, Unit: "seconds"},
+		collector.SignalQueueDepth:   {Key: collector.SignalQueueDepth, ZScore: f64(0.1), PctChangeMean: 2, Unit: "requests"},
+		collector.SignalKVCacheUsage: {Key: collector.SignalKVCacheUsage, BaselineMean: 0.05, IncidentMean: 0.06, Unit: "ratio"},
+	}
+	diag := gateEvaluator().Evaluate(deltas)
+
+	if diag.Status != StatusNoIncident {
+		t.Fatalf("expected NO_INCIDENT, got %q", diag.Status)
+	}
+	if diag.LikelyCause != "" {
+		t.Errorf("expected empty LikelyCause for NO_INCIDENT (Status is authoritative), got %q", diag.LikelyCause)
+	}
+	if len(diag.DetectionSignals) != 0 {
+		t.Errorf("expected no detection signals for a healthy workload, got %v", diag.DetectionSignals)
+	}
+	if diag.InsufficientEvidenceReason != "" {
+		t.Errorf("NO_INCIDENT must not carry an insufficient-evidence reason, got %q", diag.InsufficientEvidenceReason)
+	}
+}
+
+// TestGateBorderlineUndetermined: borderline evidence (Z in [1.5,2.0) or
+// |%dev| in [30,50)) must never silently become a determined incident, even
+// when a hypothesis happens to lead.
+func TestGateBorderlineUndetermined(t *testing.T) {
+	// TTFT P95 is histogram-sourced (no Z-score) -> the gate uses the P95
+	// percentage-deviation bands. |35| sits in the [30,50] borderline band.
+	deltas := map[collector.SignalKey]DeltaCompare{
+		collector.SignalTTFTP95: {Key: collector.SignalTTFTP95, PctChangeP95: 35, IncidentP95: 1.35, BaselineP95: 1.0, StatSource: "histogram_buckets", Unit: "seconds"},
+	}
+	diag := gateEvaluator().Evaluate(deltas)
+
+	if diag.Status != StatusIncidentUndetermined {
+		t.Fatalf("borderline evidence must yield INCIDENT_UNDETERMINED, got %q", diag.Status)
+	}
+	if diag.LikelyCause != "" {
+		t.Errorf("borderline evidence must not assert a cause, got %q", diag.LikelyCause)
+	}
+	if !strings.Contains(diag.InsufficientEvidenceReason, "borderline") {
+		t.Errorf("expected the borderline wording, got %q", diag.InsufficientEvidenceReason)
+	}
+}
+
+// TestGateNearTieUndetermined: clear evidence but a best-vs-second gap below
+// the abstention margin -> INCIDENT_UNDETERMINED with the margin wording.
+// TTFT P95 rise alone raises prefill and config to the same score (0.30),
+// leaving a zero gap well under the 0.10 margin.
+func TestGateNearTieUndetermined(t *testing.T) {
+	deltas := map[collector.SignalKey]DeltaCompare{
+		collector.SignalTTFTP95: {Key: collector.SignalTTFTP95, PctChangeP95: 150, IncidentP95: 2.5, BaselineP95: 1.0, StatSource: "histogram_buckets", Unit: "seconds"},
+	}
+	diag := gateEvaluator().Evaluate(deltas)
+
+	if diag.Status != StatusIncidentUndetermined {
+		t.Fatalf("near-tie (prefill 0.30 vs config 0.30, gap 0 < margin) must be UNDETERMINED, got %q", diag.Status)
+	}
+	if diag.LikelyCause != "" {
+		t.Errorf("near-tie must not assert a cause, got %q", diag.LikelyCause)
+	}
+	if !strings.Contains(diag.InsufficientEvidenceReason, "abstention margin") {
+		t.Errorf("expected the abstention-margin wording, got %q", diag.InsufficientEvidenceReason)
+	}
+}
+
+// TestGateCounterFloor: a counter signal with a sub-event absolute change
+// (tiny-baseline percentage blow-up) must be suppressed by the absolute
+// floor and must not flip the gate to an incident.
+func TestGateCounterFloor(t *testing.T) {
+	deltas := map[collector.SignalKey]DeltaCompare{
+		// +120% reads as alarming, but 0 -> 0.05/step is a sub-event delta:
+		// without the floor this would classify clear on the percentage alone.
+		collector.SignalPreemptions: {Key: collector.SignalPreemptions, BaselineMean: 0, IncidentMean: 0.05, PctChangeMean: 120, Unit: "preemptions/step"},
+		// A genuine but small counter move (100 -> 120, +20%) is below the
+		// borderline band, so it contributes no evidence either.
+		collector.SignalCompletedReqs: {Key: collector.SignalCompletedReqs, BaselineMean: 100, IncidentMean: 120, PctChangeMean: 20, Unit: "requests/step"},
+	}
+	diag := gateEvaluator().Evaluate(deltas)
+
+	if diag.Status != StatusNoIncident {
+		t.Fatalf("counter floor must suppress sub-event deltas -> NO_INCIDENT, got %q", diag.Status)
+	}
+
+	// Sanity: with a >=1/step preemption change the floor is passed and the
+	// percentage path can reach clear -> an incident is indicated.
+	deltas[collector.SignalPreemptions] = DeltaCompare{Key: collector.SignalPreemptions, BaselineMean: 0, IncidentMean: 3, PctChangeMean: 100, Unit: "preemptions/step"}
+	diag2 := gateEvaluator().Evaluate(deltas)
+	if diag2.Status == StatusNoIncident {
+		t.Errorf("a genuine 3/step preemption rise should indicate an incident, got NO_INCIDENT")
+	}
+}
+
+// TestGateKVCacheAbsoluteRise: a 0.04 -> 0.85 KV-cache rise is +1830% on the
+// percentage path, which is misleading; the gate must classify on the
+// absolute ratio rise (incident - baseline) instead of the absolute level,
+// so that steady-state high utilization (e.g. 0.80 -> 0.85) does NOT fire.
+func TestGateKVCacheAbsoluteRise(t *testing.T) {
+	// 0.04 -> 0.85: rise 0.81 >= 0.50 -> clear evidence.
+	deltas := map[collector.SignalKey]DeltaCompare{
+		collector.SignalKVCacheUsage: {Key: collector.SignalKVCacheUsage, BaselineMean: 0.04, IncidentMean: 0.85, PctChangeMean: 2075, Unit: "ratio"},
+	}
+	diag := gateEvaluator().Evaluate(deltas)
+
+	// Rise 0.81 >= 0.50 -> clear incident evidence (not NO_INCIDENT).
+	if diag.Status == StatusNoIncident {
+		t.Fatalf("KV rise 0.04->0.85 must be clear incident evidence, got NO_INCIDENT")
+	}
+	// Only the KV delta is present, so every hypothesis scores 0 and the
+	// verdict abstains; the gate note must cite the absolute rise.
+	if diag.Status != StatusIncidentUndetermined {
+		t.Fatalf("with only a KV delta the hypotheses tie at 0 -> UNDETERMINED, got %q", diag.Status)
+	}
+	found := false
+	for _, s := range diag.DetectionSignals {
+		if strings.Contains(s, "absolute rise") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("expected the KV gate note to cite the absolute rise, got %v", diag.DetectionSignals)
+	}
+
+	// Steady-state high utilization: 0.80 -> 0.85 is a rise of only 0.05,
+	// below the 0.25 borderline band. Must be NO_INCIDENT (not fired).
+	flatDeltas := map[collector.SignalKey]DeltaCompare{
+		collector.SignalKVCacheUsage: {Key: collector.SignalKVCacheUsage, BaselineMean: 0.80, IncidentMean: 0.85, PctChangeMean: 6.25, Unit: "ratio"},
+	}
+	flatDiag := gateEvaluator().Evaluate(flatDeltas)
+	if flatDiag.Status != StatusNoIncident {
+		t.Fatalf("steady-state KV 0.80->0.85 (rise 0.05) must be NO_INCIDENT, got %q", flatDiag.Status)
+	}
+}
+
+// TestGateDeterminesQueueSaturation: the queue-saturation signature (queue Z>2,
+// TTFT up, TPOT flat) must reach INCIDENT_DETERMINED with the queue cause.
+func TestGateDeterminesQueueSaturation(t *testing.T) {
+	z5, z4 := 5.0, 4.0
+	deltas := map[collector.SignalKey]DeltaCompare{
+		collector.SignalQueueDepth:  {Key: collector.SignalQueueDepth, PctChangeMean: 200, ZScore: &z5, IncidentMean: 15, BaselineMean: 5, Unit: "requests"},
+		collector.SignalTTFTP95:     {Key: collector.SignalTTFTP95, PctChangeP95: 150, ZScore: &z4, IncidentP95: 2.5, BaselineP95: 1.0, Unit: "seconds"},
+		collector.SignalTPOTP95:     {Key: collector.SignalTPOTP95, PctChangeMean: 2, IncidentP95: 0.05, BaselineP95: 0.049, Unit: "seconds"},
+		collector.SignalRunningReqs: {Key: collector.SignalRunningReqs, IncidentMean: 30, BaselineMean: 28, Unit: "requests"},
+	}
+	diag := gateEvaluator().Evaluate(deltas)
+
+	if diag.Status != StatusIncidentDetermined {
+		t.Fatalf("queue saturation signature must be DETERMINED, got %q (cause %q)", diag.Status, diag.LikelyCause)
+	}
+	if diag.LikelyCause != "Inference Request Queue Saturation" {
+		t.Errorf("expected queue saturation, got %q", diag.LikelyCause)
+	}
+	if diag.InsufficientEvidenceReason != "" {
+		t.Errorf("determined verdict must not carry an insufficient-evidence reason, got %q", diag.InsufficientEvidenceReason)
+	}
+}
+
+// TestGateDeterminesKVExhaustion: the KV-exhaustion signature (dwell >= 0.50,
+// TPOT up, preemptions) must reach INCIDENT_DETERMINED with the KV cause.
+func TestGateDeterminesKVExhaustion(t *testing.T) {
+	dwell := 13.0 / 19.0 // 68% of window at/above 0.90
+	deltas := map[collector.SignalKey]DeltaCompare{
+		collector.SignalKVCacheUsage: {
+			Key: collector.SignalKVCacheUsage, Friendly: "KV Cache Usage", Unit: "ratio",
+			BaselineMean: 0.044, IncidentMean: 0.853, IncidentP95: 0.946, SaturationDwell: &dwell,
+		},
+		collector.SignalTPOTP95: {
+			Key: collector.SignalTPOTP95, Friendly: "Time per Output Token (P95)", Unit: "seconds",
+			BaselineP95: 0.0243, IncidentP95: 0.50, PctChangeP95: 1961.9,
+		},
+		collector.SignalPreemptions: {
+			Key: collector.SignalPreemptions, Friendly: "Request Preemptions", Unit: "preemptions/step",
+			BaselineMean: 0, IncidentMean: 1.4,
+		},
+	}
+	diag := gateEvaluator().Evaluate(deltas)
+
+	if diag.Status != StatusIncidentDetermined {
+		t.Fatalf("KV exhaustion signature must be DETERMINED, got %q (cause %q)", diag.Status, diag.LikelyCause)
+	}
+	if diag.LikelyCause != "KV Cache Exhaustion & Request Preemption" {
+		t.Errorf("expected KV cache exhaustion, got %q", diag.LikelyCause)
+	}
+}
+
+// TestGateDeterminesConfigRegression: the config-regression signature (TTFT up,
+// completed-request rate flat, running requests down) must reach
+// INCIDENT_DETERMINED with the config cause.
+func TestGateDeterminesConfigRegression(t *testing.T) {
+	deltas := map[collector.SignalKey]DeltaCompare{
+		collector.SignalTTFTP95:       {Key: collector.SignalTTFTP95, PctChangeP95: 150, IncidentP95: 2.5, BaselineP95: 1.0, Unit: "seconds"},
+		collector.SignalCompletedReqs: {Key: collector.SignalCompletedReqs, BaselineMean: 100, IncidentMean: 110, PctChangeMean: 10, Unit: "requests/step"},
+		collector.SignalRunningReqs:   {Key: collector.SignalRunningReqs, BaselineMean: 20, IncidentMean: 4, PctChangeMean: -80, Unit: "requests"},
+	}
+	diag := gateEvaluator().Evaluate(deltas)
+
+	if diag.Status != StatusIncidentDetermined {
+		t.Fatalf("config regression signature must be DETERMINED, got %q (cause %q)", diag.Status, diag.LikelyCause)
+	}
+	if diag.LikelyCause != "Serving Configuration Regression" {
+		t.Errorf("expected config regression, got %q", diag.LikelyCause)
+	}
+}
+
+// TestGatePrefillSignature: the prefill signature (TTFT up + queue flat)
+// leads to prefill, but its gap vs queue saturation is ~0.10 — exactly the
+// default margin. Bracket the gap so the test is float-safe: at a 0.05 margin
+// prefill is DETERMINED; at a 0.20 margin it abstains.
+func TestGatePrefillSignature(t *testing.T) {
+	deltas := map[collector.SignalKey]DeltaCompare{
+		collector.SignalTTFTP95:    {Key: collector.SignalTTFTP95, PctChangeP95: 100, IncidentP95: 2.0, BaselineP95: 1.0, Unit: "seconds"},
+		collector.SignalQueueDepth: {Key: collector.SignalQueueDepth, PctChangeMean: 5, IncidentMean: 5, BaselineMean: 4.76, Unit: "requests"},
+	}
+
+	d5 := (&HypothesisEvaluator{AnomalyThreshold: 50, ZScoreThreshold: 2.0, AbstentionMargin: f64(0.05)}).Evaluate(deltas)
+	if d5.Status != StatusIncidentDetermined {
+		t.Fatalf("prefill leads at a 0.05 margin; want DETERMINED, got %q (cause %q)", d5.Status, d5.LikelyCause)
+	}
+	if d5.LikelyCause != "Large Prompt Prefill Delay" {
+		t.Errorf("expected prefill to lead, got %q", d5.LikelyCause)
+	}
+
+	d20 := (&HypothesisEvaluator{AnomalyThreshold: 50, ZScoreThreshold: 2.0, AbstentionMargin: f64(0.20)}).Evaluate(deltas)
+	if d20.Status != StatusIncidentUndetermined {
+		t.Fatalf("prefill-vs-queue gap ~0.10 is below the 0.20 margin; want UNDETERMINED, got %q", d20.Status)
+	}
+}
+
+// TestDiagnosisJSONContract: the Phase 4C.2 fields ride the existing JSON
+// output and the status-dependent LikelyCause / reason semantics are stable.
+func TestDiagnosisJSONContract(t *testing.T) {
+	// Determined: fields present; the reason is empty -> omitted (omitempty).
+	diag := gateEvaluator().Evaluate(map[collector.SignalKey]DeltaCompare{
+		collector.SignalQueueDepth: {Key: collector.SignalQueueDepth, ZScore: f64(5), PctChangeMean: 200, IncidentMean: 15, BaselineMean: 5, Unit: "requests"},
+		collector.SignalTTFTP95:    {Key: collector.SignalTTFTP95, ZScore: f64(4), PctChangeP95: 150, IncidentP95: 2.5, BaselineP95: 1.0, Unit: "seconds"},
+	})
+	und := gateEvaluator().Evaluate(map[collector.SignalKey]DeltaCompare{
+		collector.SignalTTFTP95: {Key: collector.SignalTTFTP95, PctChangeP95: 150, StatSource: "histogram_buckets", Unit: "seconds"},
+	})
+	none := gateEvaluator().Evaluate(map[collector.SignalKey]DeltaCompare{})
+
+	for name, d := range map[string]Diagnosis{"determined": diag, "undetermined": und, "no_incident": none} {
+		b, err := json.Marshal(d)
+		if err != nil {
+			t.Fatalf("%s: marshal: %v", name, err)
+		}
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatalf("%s: unmarshal: %v", name, err)
+		}
+		for _, key := range []string{"status", "confidence_score", "detection_signals", "likely_cause"} {
+			if _, ok := m[key]; !ok {
+				t.Errorf("%s: missing JSON field %q in %s", name, key, b)
+			}
+		}
+		if string(m["detection_signals"]) == "null" {
+			t.Errorf("%s: detection_signals must be an array, got null", name)
+		}
+	}
+
+	if _, ok := mReason(diag); ok {
+		t.Errorf("determined verdict should omit the empty reason (omitempty)")
+	}
+	if _, ok := mReason(und); !ok {
+		t.Errorf("undetermined verdict must carry insufficient_evidence_reason")
+	}
+	undBytes, _ := json.Marshal(und)
+	var undMap map[string]json.RawMessage
+	_ = json.Unmarshal(undBytes, &undMap)
+	if string(undMap["likely_cause"]) != "\"\"" {
+		t.Errorf("undetermined likely_cause should marshal to the empty string, got %s", undMap["likely_cause"])
+	}
+	noneBytes, _ := json.Marshal(none)
+	var noneMap map[string]json.RawMessage
+	_ = json.Unmarshal(noneBytes, &noneMap)
+	if string(noneMap["likely_cause"]) != "\"\"" {
+		t.Errorf("no-incident likely_cause should marshal to the empty string (Status is authoritative), got %s", noneMap["likely_cause"])
+	}
+}
+
+// mReason extracts the (omitempty) insufficient_evidence_reason field, if set.
+func mReason(d Diagnosis) (json.RawMessage, bool) {
+	b, _ := json.Marshal(d)
+	var m map[string]json.RawMessage
+	_ = json.Unmarshal(b, &m)
+	r, ok := m["insufficient_evidence_reason"]
+	return r, ok
+}
+
+// ---------------------------------------------------------------------
 // Investigate integration over httptest Prometheus (histogram + fallback)
 // ---------------------------------------------------------------------
 
@@ -425,7 +730,7 @@ func TestInvestigateHistogramPathOverHTTP(t *testing.T) {
 	srv := histInvestigateAPI(t, ttft, tpot)
 	defer srv.Close()
 
-	inv := NewInvestigator(collector.NewPromClient(srv.URL), 50.0)
+	inv := NewInvestigator(collector.NewPromClient(srv.URL), GateConfig{AnomalyThreshold: 50.0})
 	start := time.Unix(200, 0).UTC()
 	end := time.Unix(300, 0).UTC()
 
@@ -523,7 +828,7 @@ func modelAmbiguityAPI(t *testing.T, models []string) *httptest.Server {
 // than averaging unrelated models together.
 func TestInvestigateNoSelectedModelMultipleAvailable(t *testing.T) {
 	srv := modelAmbiguityAPI(t, []string{"llama-3-70b", "mistral-8x7b"})
-	inv := NewInvestigator(collector.NewPromClient(srv.URL), 50.0)
+	inv := NewInvestigator(collector.NewPromClient(srv.URL), GateConfig{AnomalyThreshold: 50.0})
 
 	_, err := inv.Investigate(context.Background(), Request{
 		ServiceName: "vllm",
@@ -548,7 +853,7 @@ func TestInvestigateSelectedModelProceeds(t *testing.T) {
 	srv := modelAmbiguityAPI(t, []string{"llama-3-70b", "mistral-8x7b"})
 	c := collector.NewPromClient(srv.URL)
 	c.SetModelSelector("llama-3-70b")
-	inv := NewInvestigator(c, 50.0)
+	inv := NewInvestigator(c, GateConfig{AnomalyThreshold: 50.0})
 
 	// No range data is served, so the investigation should reach the
 	// "no incident-window telemetry available" error — proving the model
@@ -610,7 +915,7 @@ func TestInvestigateHistogramFallbackOverHTTP(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	inv := NewInvestigator(collector.NewPromClient(srv.URL), 50.0)
+	inv := NewInvestigator(collector.NewPromClient(srv.URL), GateConfig{AnomalyThreshold: 50.0})
 	start := time.Unix(200, 0).UTC()
 	end := time.Unix(300, 0).UTC()
 
@@ -697,7 +1002,7 @@ func TestInvestigatePairedFallback(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	inv := NewInvestigator(collector.NewPromClient(srv.URL), 50.0)
+	inv := NewInvestigator(collector.NewPromClient(srv.URL), GateConfig{AnomalyThreshold: 50.0})
 	res, err := inv.Investigate(context.Background(), Request{
 		ServiceName: "vllm",
 		StartTime:   time.Unix(200, 0).UTC(),
@@ -800,7 +1105,7 @@ func TestInvestigatePairedFallbackInvalidSum(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	inv := NewInvestigator(collector.NewPromClient(srv.URL), 50.0)
+	inv := NewInvestigator(collector.NewPromClient(srv.URL), GateConfig{AnomalyThreshold: 50.0})
 	res, err := inv.Investigate(context.Background(), Request{
 		ServiceName: "vllm",
 		StartTime:   time.Unix(200, 0).UTC(),

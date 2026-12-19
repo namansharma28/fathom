@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/grafene/fathom/internal/engine"
 )
 
 // FaultType represents the type of injected fault.
@@ -29,13 +31,17 @@ const (
 	FaultHoldoutPartial   FaultType = "partial_kv_preemption"
 )
 
-// ExpectedDiagnosis maps fault types to the expected likely_cause string.
+// ExpectedDiagnosis maps fault types to the expected likely_cause string
+// when Status is INCIDENT_DETERMINED. For FaultHealthy the engine does not
+// assert a cause; the expected classification is the STATUS
+// (NO_INCIDENT or INCIDENT_UNDETERMINED, which is a correct abstention),
+// not a likely_cause string, so the healthy entry is empty.
 var ExpectedDiagnosis = map[FaultType]string{
 	FaultQueueSpike:       "Inference Request Queue Saturation",
 	FaultKVExhaustion:     "KV Cache Exhaustion & Request Preemption",
 	FaultConfigRegression: "Serving Configuration Regression",
 	FaultPromptBurst:      "Large Prompt Prefill Delay",
-	FaultHealthy:          "No Incident",
+	FaultHealthy:          "",                                         // Status-based; no expected cause string
 	FaultHoldoutCombined:  "KV Cache Exhaustion & Request Preemption", // Primary expected
 	FaultHoldoutPartial:   "KV Cache Exhaustion & Request Preemption",
 }
@@ -55,12 +61,16 @@ type TrialResult struct {
 	// - Investigation execution time
 	// This is NOT pure engine execution latency.
 	DetectionDelay time.Duration `json:"detection_delay_ms"`
-	LikelyCause    string        `json:"likely_cause"`
-	Confidence     string        `json:"confidence"` // HIGH, MEDIUM, LOW
-	Alternatives   []string      `json:"alternatives"`
-	CorrectTop1    bool          `json:"correct_top1"`
-	CorrectTop3    bool          `json:"correct_top3"`
-	Error          string        `json:"error,omitempty"` // Non-empty if investigation failed
+	// Status is the engine's authoritative diagnosis classification
+	// (NO_INCIDENT / INCIDENT_DETERMINED / INCIDENT_UNDETERMINED). All
+	// metric classification keys off Status, not the LikelyCause string.
+	Status       engine.DiagnosisStatus `json:"status"`
+	LikelyCause  string                 `json:"likely_cause"` // Asserted cause only when Status == INCIDENT_DETERMINED
+	Confidence   string                 `json:"confidence"`   // HIGH, MEDIUM, LOW
+	Alternatives []string               `json:"alternatives"`
+	CorrectTop1  bool                   `json:"correct_top1"`
+	CorrectTop3  bool                   `json:"correct_top3"`
+	Error        string                 `json:"error,omitempty"` // Non-empty if investigation failed
 }
 
 // ScenarioMetrics aggregates metrics across trials for one fault type.
@@ -79,20 +89,25 @@ type ScenarioMetrics struct {
 	DetectedRecall    float64 `json:"detected_recall"`
 	DetectedF1        float64 `json:"detected_f1"`
 	// Multiclass Root-Cause Classification (B)
-	ClassifiedTP        int     `json:"classified_tp"` // Correct root cause
-	ClassifiedFP        int     `json:"classified_fp"` // Wrong root cause (incident detected but wrong cause)
-	ClassifiedFN        int     `json:"classified_fn"` // Missed root cause (incident detected but "No Incident" or empty)
+	ClassifiedTP        int     `json:"classified_tp"` // Correct root cause (Status == INCIDENT_DETERMINED, cause matches)
+	ClassifiedFP        int     `json:"classified_fp"` // Incident detected but wrong/absent cause (DETERMINED wrong, or UNDETERMINED)
+	ClassifiedFN        int     `json:"classified_fn"` // Missed root cause (NO_INCIDENT)
 	ClassifiedPrecision float64 `json:"classified_precision"`
 	ClassifiedRecall    float64 `json:"classified_recall"`
 	ClassifiedF1        float64 `json:"classified_f1"`
 	// Top-k accuracy among COMPLETED trials
-	Top1Accuracy   float64            `json:"top1_accuracy"` // Correct root cause / CompletedTrials
-	Top3Accuracy   float64            `json:"top3_accuracy"` // Correct in top-3 / CompletedTrials
-	MeanDelay      time.Duration      `json:"mean_detection_delay_ms"`
-	MedianDelay    time.Duration      `json:"median_detection_delay_ms"`
-	P95Delay       time.Duration      `json:"p95_detection_delay_ms"`
-	ConfidenceDist map[string]int     `json:"confidence_distribution"` // HIGH/MEDIUM/LOW counts
-	Calibration    []CalibrationPoint `json:"calibration_curve"`       // reliability diagram points
+	Top1Accuracy           float64 `json:"top1_accuracy"`            // Correct root cause / CompletedTrials
+	Top3Accuracy           float64 `json:"top3_accuracy"`            // Correct in top-3 / CompletedTrials
+	DeterminedTop1Accuracy float64 `json:"determined_top1_accuracy"` // Top-1 among INCIDENT_DETERMINED trials only (conditional)
+	// Status breakdown among completed trials
+	StatusCounts       map[string]int     `json:"status_counts"`       // e.g. {"NO_INCIDENT": n, "INCIDENT_DETERMINED": n, "INCIDENT_UNDETERMINED": n}
+	HealthyAbstentions int                `json:"healthy_abstentions"` // Healthy trials with INCIDENT_UNDETERMINED (not FPs)
+	FaultUndetermined  int                `json:"fault_undetermined"`  // Fault trials with INCIDENT_UNDETERMINED (detected but cause undetermined)
+	MeanDelay          time.Duration      `json:"mean_detection_delay_ms"`
+	MedianDelay        time.Duration      `json:"median_detection_delay_ms"`
+	P95Delay           time.Duration      `json:"p95_detection_delay_ms"`
+	ConfidenceDist     map[string]int     `json:"confidence_distribution"` // HIGH/MEDIUM/LOW counts
+	Calibration        []CalibrationPoint `json:"calibration_curve"`       // reliability diagram points
 }
 
 // CalibrationPoint represents one bin in the reliability diagram.
@@ -113,6 +128,7 @@ type jsonTrialResult struct {
 	InjectedAt       time.Time `json:"injected_at"`
 	DiagnosedAt      time.Time `json:"diagnosed_at"`
 	DetectionDelayMs float64   `json:"detection_delay_ms"`
+	Status           string    `json:"status"`
 	LikelyCause      string    `json:"likely_cause"`
 	Confidence       string    `json:"confidence"`
 	Alternatives     []string  `json:"alternatives"`
@@ -124,31 +140,35 @@ type jsonTrialResult struct {
 // jsonScenarioMetrics is the wire form of ScenarioMetrics. The detection
 // delay statistics are exposed as floating-point millisecond values.
 type jsonScenarioMetrics struct {
-	FaultType           FaultType          `json:"fault_type"`
-	Trials              int                `json:"trials"`
-	CompletedTrials     int                `json:"completed_trials"`
-	ErrorTrials         int                `json:"error_trials"`
-	CompletionRate      float64            `json:"completion_rate"`
-	DetectedTP          int                `json:"detected_tp"`
-	DetectedFP          int                `json:"detected_fp"`
-	DetectedTN          int                `json:"detected_tn"`
-	DetectedFN          int                `json:"detected_fn"`
-	DetectedPrecision   float64            `json:"detected_precision"`
-	DetectedRecall      float64            `json:"detected_recall"`
-	DetectedF1          float64            `json:"detected_f1"`
-	ClassifiedTP        int                `json:"classified_tp"`
-	ClassifiedFP        int                `json:"classified_fp"`
-	ClassifiedFN        int                `json:"classified_fn"`
-	ClassifiedPrecision float64            `json:"classified_precision"`
-	ClassifiedRecall    float64            `json:"classified_recall"`
-	ClassifiedF1        float64            `json:"classified_f1"`
-	Top1Accuracy        float64            `json:"top1_accuracy"`
-	Top3Accuracy        float64            `json:"top3_accuracy"`
-	MeanDelayMs         float64            `json:"mean_detection_delay_ms"`
-	MedianDelayMs       float64            `json:"median_detection_delay_ms"`
-	P95DelayMs          float64            `json:"p95_detection_delay_ms"`
-	ConfidenceDist      map[string]int     `json:"confidence_distribution"`
-	Calibration         []CalibrationPoint `json:"calibration_curve"`
+	FaultType              FaultType          `json:"fault_type"`
+	Trials                 int                `json:"trials"`
+	CompletedTrials        int                `json:"completed_trials"`
+	ErrorTrials            int                `json:"error_trials"`
+	CompletionRate         float64            `json:"completion_rate"`
+	DetectedTP             int                `json:"detected_tp"`
+	DetectedFP             int                `json:"detected_fp"`
+	DetectedTN             int                `json:"detected_tn"`
+	DetectedFN             int                `json:"detected_fn"`
+	DetectedPrecision      float64            `json:"detected_precision"`
+	DetectedRecall         float64            `json:"detected_recall"`
+	DetectedF1             float64            `json:"detected_f1"`
+	ClassifiedTP           int                `json:"classified_tp"`
+	ClassifiedFP           int                `json:"classified_fp"`
+	ClassifiedFN           int                `json:"classified_fn"`
+	ClassifiedPrecision    float64            `json:"classified_precision"`
+	ClassifiedRecall       float64            `json:"classified_recall"`
+	ClassifiedF1           float64            `json:"classified_f1"`
+	Top1Accuracy           float64            `json:"top1_accuracy"`
+	Top3Accuracy           float64            `json:"top3_accuracy"`
+	DeterminedTop1Accuracy float64            `json:"determined_top1_accuracy"`
+	StatusCounts           map[string]int     `json:"status_counts"`
+	HealthyAbstentions     int                `json:"healthy_abstentions"`
+	FaultUndetermined      int                `json:"fault_undetermined"`
+	MeanDelayMs            float64            `json:"mean_detection_delay_ms"`
+	MedianDelayMs          float64            `json:"median_detection_delay_ms"`
+	P95DelayMs             float64            `json:"p95_detection_delay_ms"`
+	ConfidenceDist         map[string]int     `json:"confidence_distribution"`
+	Calibration            []CalibrationPoint `json:"calibration_curve"`
 }
 
 // MarshalJSON renders TrialResult with detection_delay_ms as a
@@ -161,6 +181,7 @@ func (t TrialResult) MarshalJSON() ([]byte, error) {
 		InjectedAt:       t.InjectedAt,
 		DiagnosedAt:      t.DiagnosedAt,
 		DetectionDelayMs: durationMs(t.DetectionDelay),
+		Status:           string(t.Status),
 		LikelyCause:      t.LikelyCause,
 		Confidence:       t.Confidence,
 		Alternatives:     t.Alternatives,
@@ -184,6 +205,7 @@ func (t *TrialResult) UnmarshalJSON(data []byte) error {
 		InjectedAt:     j.InjectedAt,
 		DiagnosedAt:    j.DiagnosedAt,
 		DetectionDelay: time.Duration(j.DetectionDelayMs * 1e6),
+		Status:         engine.DiagnosisStatus(j.Status),
 		LikelyCause:    j.LikelyCause,
 		Confidence:     j.Confidence,
 		Alternatives:   j.Alternatives,
@@ -198,31 +220,35 @@ func (t *TrialResult) UnmarshalJSON(data []byte) error {
 // floating-point millisecond values.
 func (m ScenarioMetrics) MarshalJSON() ([]byte, error) {
 	return json.Marshal(jsonScenarioMetrics{
-		FaultType:           m.FaultType,
-		Trials:              m.Trials,
-		CompletedTrials:     m.CompletedTrials,
-		ErrorTrials:         m.ErrorTrials,
-		CompletionRate:      m.CompletionRate,
-		DetectedTP:          m.DetectedTP,
-		DetectedFP:          m.DetectedFP,
-		DetectedTN:          m.DetectedTN,
-		DetectedFN:          m.DetectedFN,
-		DetectedPrecision:   m.DetectedPrecision,
-		DetectedRecall:      m.DetectedRecall,
-		DetectedF1:          m.DetectedF1,
-		ClassifiedTP:        m.ClassifiedTP,
-		ClassifiedFP:        m.ClassifiedFP,
-		ClassifiedFN:        m.ClassifiedFN,
-		ClassifiedPrecision: m.ClassifiedPrecision,
-		ClassifiedRecall:    m.ClassifiedRecall,
-		ClassifiedF1:        m.ClassifiedF1,
-		Top1Accuracy:        m.Top1Accuracy,
-		Top3Accuracy:        m.Top3Accuracy,
-		MeanDelayMs:         durationMs(m.MeanDelay),
-		MedianDelayMs:       durationMs(m.MedianDelay),
-		P95DelayMs:          durationMs(m.P95Delay),
-		ConfidenceDist:      m.ConfidenceDist,
-		Calibration:         m.Calibration,
+		FaultType:              m.FaultType,
+		Trials:                 m.Trials,
+		CompletedTrials:        m.CompletedTrials,
+		ErrorTrials:            m.ErrorTrials,
+		CompletionRate:         m.CompletionRate,
+		DetectedTP:             m.DetectedTP,
+		DetectedFP:             m.DetectedFP,
+		DetectedTN:             m.DetectedTN,
+		DetectedFN:             m.DetectedFN,
+		DetectedPrecision:      m.DetectedPrecision,
+		DetectedRecall:         m.DetectedRecall,
+		DetectedF1:             m.DetectedF1,
+		ClassifiedTP:           m.ClassifiedTP,
+		ClassifiedFP:           m.ClassifiedFP,
+		ClassifiedFN:           m.ClassifiedFN,
+		ClassifiedPrecision:    m.ClassifiedPrecision,
+		ClassifiedRecall:       m.ClassifiedRecall,
+		ClassifiedF1:           m.ClassifiedF1,
+		Top1Accuracy:           m.Top1Accuracy,
+		Top3Accuracy:           m.Top3Accuracy,
+		DeterminedTop1Accuracy: m.DeterminedTop1Accuracy,
+		StatusCounts:           m.StatusCounts,
+		HealthyAbstentions:     m.HealthyAbstentions,
+		FaultUndetermined:      m.FaultUndetermined,
+		MeanDelayMs:            durationMs(m.MeanDelay),
+		MedianDelayMs:          durationMs(m.MedianDelay),
+		P95DelayMs:             durationMs(m.P95Delay),
+		ConfidenceDist:         m.ConfidenceDist,
+		Calibration:            m.Calibration,
 	})
 }
 
@@ -234,31 +260,35 @@ func (m *ScenarioMetrics) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*m = ScenarioMetrics{
-		FaultType:           j.FaultType,
-		Trials:              j.Trials,
-		CompletedTrials:     j.CompletedTrials,
-		ErrorTrials:         j.ErrorTrials,
-		CompletionRate:      j.CompletionRate,
-		DetectedTP:          j.DetectedTP,
-		DetectedFP:          j.DetectedFP,
-		DetectedTN:          j.DetectedTN,
-		DetectedFN:          j.DetectedFN,
-		DetectedPrecision:   j.DetectedPrecision,
-		DetectedRecall:      j.DetectedRecall,
-		DetectedF1:          j.DetectedF1,
-		ClassifiedTP:        j.ClassifiedTP,
-		ClassifiedFP:        j.ClassifiedFP,
-		ClassifiedFN:        j.ClassifiedFN,
-		ClassifiedPrecision: j.ClassifiedPrecision,
-		ClassifiedRecall:    j.ClassifiedRecall,
-		ClassifiedF1:        j.ClassifiedF1,
-		Top1Accuracy:        j.Top1Accuracy,
-		Top3Accuracy:        j.Top3Accuracy,
-		MeanDelay:           time.Duration(j.MeanDelayMs * 1e6),
-		MedianDelay:         time.Duration(j.MedianDelayMs * 1e6),
-		P95Delay:            time.Duration(j.P95DelayMs * 1e6),
-		ConfidenceDist:      j.ConfidenceDist,
-		Calibration:         j.Calibration,
+		FaultType:              j.FaultType,
+		Trials:                 j.Trials,
+		CompletedTrials:        j.CompletedTrials,
+		ErrorTrials:            j.ErrorTrials,
+		CompletionRate:         j.CompletionRate,
+		DetectedTP:             j.DetectedTP,
+		DetectedFP:             j.DetectedFP,
+		DetectedTN:             j.DetectedTN,
+		DetectedFN:             j.DetectedFN,
+		DetectedPrecision:      j.DetectedPrecision,
+		DetectedRecall:         j.DetectedRecall,
+		DetectedF1:             j.DetectedF1,
+		ClassifiedTP:           j.ClassifiedTP,
+		ClassifiedFP:           j.ClassifiedFP,
+		ClassifiedFN:           j.ClassifiedFN,
+		ClassifiedPrecision:    j.ClassifiedPrecision,
+		ClassifiedRecall:       j.ClassifiedRecall,
+		ClassifiedF1:           j.ClassifiedF1,
+		Top1Accuracy:           j.Top1Accuracy,
+		Top3Accuracy:           j.Top3Accuracy,
+		DeterminedTop1Accuracy: j.DeterminedTop1Accuracy,
+		StatusCounts:           j.StatusCounts,
+		HealthyAbstentions:     j.HealthyAbstentions,
+		FaultUndetermined:      j.FaultUndetermined,
+		MeanDelay:              time.Duration(j.MeanDelayMs * 1e6),
+		MedianDelay:            time.Duration(j.MedianDelayMs * 1e6),
+		P95Delay:               time.Duration(j.P95DelayMs * 1e6),
+		ConfidenceDist:         j.ConfidenceDist,
+		Calibration:            j.Calibration,
 	}
 	return nil
 }
@@ -309,6 +339,7 @@ type ConfusionMatrix struct {
 type EvaluationConfig struct {
 	SimulatorURL        string
 	PrometheusURL       string
+	APIBaseURL          string // explicit Fathom API base URL; empty -> derive from PrometheusURL
 	TrialsPerScenario   int
 	OutputDir           string
 	Scenarios           []FaultType
@@ -403,6 +434,15 @@ func CalculateScenarioMetrics(faultType FaultType, trials []TrialResult) Scenari
 	var classifiedTP, classifiedFP, classifiedFN int
 	// Top-k accuracy among completed trials
 	var correctTop1, correctTop3 int
+	// Conditional Top-1 among INCIDENT_DETERMINED trials only
+	var determinedTop1, determinedCount int
+	// Status breakdown (all completed trials)
+	statusCounts := map[string]int{
+		string(engine.StatusNoIncident):           0,
+		string(engine.StatusIncidentDetermined):   0,
+		string(engine.StatusIncidentUndetermined): 0,
+	}
+	var healthyAbstentions, faultUndetermined int
 
 	for _, t := range trials {
 		if t.Error != "" {
@@ -412,48 +452,83 @@ func CalculateScenarioMetrics(faultType FaultType, trials []TrialResult) Scenari
 		completedTrials++
 		delays = append(delays, t.DetectionDelay)
 		confDist[t.Confidence]++
+		if _, ok := statusCounts[string(t.Status)]; !ok {
+			statusCounts[string(t.Status)] = 0
+		}
+		statusCounts[string(t.Status)]++
 
-		predicted := t.LikelyCause
-
-		// === A. Binary Incident Detection ===
-		// For healthy: any positive diagnosis = FP, "No Incident" = TN
+		// === A. Binary Incident Detection (status-keyed) ===
+		// "Detected" = Status is DETERMINED or UNDETERMINED (an incident was
+		// signalled). NO_INCIDENT = not detected.
+		detected := t.Status == engine.StatusIncidentDetermined ||
+			t.Status == engine.StatusIncidentUndetermined
 		if faultType == FaultHealthy {
-			if predicted != "No Incident" && predicted != "" {
+			// 1. Healthy + NO_INCIDENT = correct negative (TN)
+			// 2. Healthy + UNDETERMINED = healthy abstention (NOT a FP)
+			// 3. Healthy + DETERMINED = false positive
+			switch {
+			case t.Status == engine.StatusIncidentDetermined:
 				detectedFP++
-			} else {
+			case t.Status == engine.StatusIncidentUndetermined:
+				healthyAbstentions++
+			default: // NO_INCIDENT (or unknown)
 				detectedTN++
 			}
 		} else {
-			// For fault scenarios: any positive diagnosis = TP, "No Incident" or empty = FN
-			if predicted != "No Incident" && predicted != "" {
+			// 4. Fault + NO_INCIDENT = false negative
+			// 5. Fault + UNDETERMINED = detected incident, cause undetermined
+			//    (binary TP; multiclass NOT a TP)
+			// 6. Fault + DETERMINED = detected (binary TP); correct cause only
+			//    when LikelyCause == expected
+			switch {
+			case t.Status == engine.StatusIncidentUndetermined:
 				detectedTP++
-			} else {
+				faultUndetermined++
+			case detected: // DETERMINED
+				detectedTP++
+			default: // NO_INCIDENT (or unknown)
 				detectedFN++
 			}
 		}
 
-		// === B. Multiclass Root-Cause Classification ===
-		// Only applicable to fault scenarios (not healthy)
+		// === B. Multiclass Root-Cause Classification (status-keyed) ===
+		// Only applicable to fault scenarios (not healthy). A correct
+		// diagnosis requires DETERMINED + matching cause; UNDETERMINED and
+		// NO_INCIDENT are not correct root-cause calls.
 		if faultType != FaultHealthy {
-			isCorrect := (predicted == expected)
+			determined := t.Status == engine.StatusIncidentDetermined
+			isCorrect := determined && (t.LikelyCause == expected)
 			isTop3 := isCorrect
 
-			// Check alternatives for top-3 (exact normalized matching)
-			for _, alt := range t.Alternatives {
-				if normalizeDiagnosis(alt) == expected {
-					isTop3 = true
-					break
+			if determined {
+				determinedCount++
+				if isCorrect {
+					determinedTop1++
 				}
 			}
 
-			if isCorrect {
+			// Top-3 credit: correct cause reachable via alternatives.
+			// Only meaningful when an incident was determined (a cause was
+			// actually asserted); UNDETERMINED/NO_INCIDENT trials have no
+			// asserted cause to rank.
+			if determined {
+				for _, alt := range t.Alternatives {
+					if normalizeDiagnosis(alt) == expected {
+						isTop3 = true
+						break
+					}
+				}
+			}
+
+			switch {
+			case isCorrect:
 				classifiedTP++
 				correctTop1++
-			} else if predicted != "" && predicted != "No Incident" {
-				// Wrong root cause but incident was detected
+			case determined:
+				// Wrong root cause but an incident was determined
 				classifiedFP++
-			} else {
-				// Missed root cause (predicted "No Incident" or empty)
+			default:
+				// NO_INCIDENT or UNDETERMINED: missed root cause
 				classifiedFN++
 			}
 
@@ -476,6 +551,8 @@ func CalculateScenarioMetrics(faultType FaultType, trials []TrialResult) Scenari
 	// Top-k accuracy among COMPLETED trials (not total attempted)
 	top1Acc := safeDiv(float64(correctTop1), float64(completedTrials))
 	top3Acc := safeDiv(float64(correctTop3), float64(completedTrials))
+	// Conditional Top-1 among DETERMINED trials only
+	condTop1 := safeDiv(float64(determinedTop1), float64(determinedCount))
 
 	meanDelay, medianDelay, p95Delay := computeDelayStats(delays)
 
@@ -506,13 +583,18 @@ func CalculateScenarioMetrics(faultType FaultType, trials []TrialResult) Scenari
 		ClassifiedRecall:    classifiedRecall,
 		ClassifiedF1:        classifiedF1,
 		// Top-k accuracy among completed trials
-		Top1Accuracy:   top1Acc,
-		Top3Accuracy:   top3Acc,
-		MeanDelay:      meanDelay,
-		MedianDelay:    medianDelay,
-		P95Delay:       p95Delay,
-		ConfidenceDist: confDist,
-		Calibration:    calibration,
+		Top1Accuracy:           top1Acc,
+		Top3Accuracy:           top3Acc,
+		DeterminedTop1Accuracy: condTop1,
+		// Status breakdown
+		StatusCounts:       statusCounts,
+		HealthyAbstentions: healthyAbstentions,
+		FaultUndetermined:  faultUndetermined,
+		MeanDelay:          meanDelay,
+		MedianDelay:        medianDelay,
+		P95Delay:           p95Delay,
+		ConfidenceDist:     confDist,
+		Calibration:        calibration,
 	}
 }
 
@@ -566,16 +648,29 @@ func computeCalibration(trials []TrialResult, faultType FaultType) []Calibration
 				continue
 			}
 			total++
-			predicted := t.LikelyCause
-			isCorrect := (predicted == expected)
-			// Alternatives carry a " (confidence XX%)" suffix, so compare the
-			// normalized diagnosis name exactly — a raw substring match would
-			// credit a wrong cause that merely shares a fragment of the
-			// expected string.
-			for _, alt := range t.Alternatives {
-				if normalizeDiagnosis(alt) == expected {
-					isCorrect = true
-					break
+			var isCorrect bool
+			if faultType == FaultHealthy {
+				// A healthy trial is correct when no incident is reported
+				// (NO_INCIDENT) or the engine abstains (UNDETERMINED).
+				// DETERMINED = a false positive = incorrect.
+				isCorrect = t.Status != engine.StatusIncidentDetermined
+			} else {
+				// Fault scenario: a correct diagnosis requires the incident to
+				// be DETERMINED AND the asserted cause to match the expected
+				// fault (or be reachable via the top alternatives).
+				// UNDETERMINED/NO_INCIDENT trials never credit as correct.
+				if t.Status == engine.StatusIncidentDetermined {
+					isCorrect = (t.LikelyCause == expected)
+					// Alternatives carry a " (confidence XX%)" suffix, so compare the
+					// normalized diagnosis name exactly — a raw substring match would
+					// credit a wrong cause that merely shares a fragment of the
+					// expected string.
+					for _, alt := range t.Alternatives {
+						if normalizeDiagnosis(alt) == expected {
+							isCorrect = true
+							break
+						}
+					}
 				}
 			}
 			if isCorrect {
@@ -612,23 +707,27 @@ func confidenceToProb(tier string) float64 {
 // The aggregate false-positive rate is derived ONLY from the healthy
 // scenario's counts; fault scenarios never contribute to its numerator or
 // denominator. The denominator is the number of COMPLETED healthy trials
-// (DetectedFP + DetectedTN), not ScenarioMetrics.Trials: errored healthy
-// trials are excluded from detection counters, so using Trials as the
-// denominator would silently understate the FP rate whenever a healthy
-// trial failed (e.g. a ground-truth assertion error).
+// (DetectedFP + DetectedTN + HealthyAbstentions), not ScenarioMetrics.Trials:
+// errored healthy trials are excluded from detection counters, so using Trials
+// as the denominator would silently understate the FP rate whenever a healthy
+// trial failed (e.g. a ground-truth assertion error). Healthy abstentions
+// (INCIDENT_UNDETERMINED on a healthy trial) are NOT false positives, but they
+// ARE completed healthy trials in which the engine signalled something, so they
+// belong in the denominator; they are excluded from the numerator.
 func OverallMetricsFromScenarios(scenarios map[FaultType]ScenarioMetrics) OverallMetrics {
 	var macroDetectedP, macroDetectedR, macroDetectedF1Sum float64
 	var macroClassifiedP, macroClassifiedR, macroClassifiedF1Sum float64
 	var microDetectedTP, microDetectedFP, microDetectedFN int
 	var microClassifiedTP, microClassifiedFP, microClassifiedFN int
 	var top1Sum, top3Sum float64
-	var healthyDetectedFP, healthyDetectedTN int
+	var healthyDetectedFP, healthyDetectedTN, healthyAbstentions int
 	count := 0
 
 	for ft, m := range scenarios {
 		if ft == FaultHealthy {
 			healthyDetectedFP = m.DetectedFP
 			healthyDetectedTN = m.DetectedTN
+			healthyAbstentions = m.HealthyAbstentions
 			continue
 		}
 		// Binary incident detection macro
@@ -678,9 +777,11 @@ func OverallMetricsFromScenarios(scenarios map[FaultType]ScenarioMetrics) Overal
 		OverallTop1: safeDiv(top1Sum, float64(count)),
 		OverallTop3: safeDiv(top3Sum, float64(count)),
 		// Healthy false positive rate = FP / completed healthy trials.
-		// Denominator is DetectedFP + DetectedTN (completed healthy trials),
-		// not Trials (which also counts errored healthy trials).
-		FalsePositiveRate: safeDiv(float64(healthyDetectedFP), float64(healthyDetectedFP+healthyDetectedTN)),
+		// Denominator is DetectedFP + DetectedTN + HealthyAbstentions
+		// (completed healthy trials), not Trials (which also counts errored
+		// healthy trials). Abstentions (UNDETERMINED) stay in the denominator
+		// but are not counted in the FP numerator.
+		FalsePositiveRate: safeDiv(float64(healthyDetectedFP), float64(healthyDetectedFP+healthyDetectedTN+healthyAbstentions)),
 	}
 }
 
@@ -694,18 +795,28 @@ func OverallMetricsFromScenarios(scenarios map[FaultType]ScenarioMetrics) Overal
 // alternative, and every fault's expected diagnosis, so each fault's expected
 // row is guaranteed to exist even when it was never the top-1 prediction.
 func BuildConfusionMatrix(trialsByFault map[FaultType][]TrialResult) ConfusionMatrix {
+	// The engine asserts no cause (empty LikelyCause) for both NO_INCIDENT and
+	// INCIDENT_UNDETERMINED, and healthy faults have no expected cause string.
+	// All of those collapse to a single "No Incident" display label in the
+	// matrix so the rows/columns stay well-defined.
+	confLabel := func(s string) string {
+		if s == "" {
+			return "No Incident"
+		}
+		return s
+	}
 	diagSet := map[string]bool{"No Incident": true}
 	for ft, trials := range trialsByFault {
 		if exp, ok := ExpectedDiagnosis[ft]; ok {
-			diagSet[exp] = true
+			diagSet[confLabel(exp)] = true
 		}
 		for _, t := range trials {
 			if t.Error != "" {
 				continue
 			}
-			diagSet[t.LikelyCause] = true
+			diagSet[confLabel(t.LikelyCause)] = true
 			for _, alt := range t.Alternatives {
-				diagSet[normalizeDiagnosis(alt)] = true
+				diagSet[confLabel(normalizeDiagnosis(alt))] = true
 			}
 		}
 	}
@@ -727,14 +838,16 @@ func BuildConfusionMatrix(trialsByFault map[FaultType][]TrialResult) ConfusionMa
 		for i := range mat {
 			mat[i] = make([]int, len(labels))
 		}
-		expIdx := labelToIdx[ExpectedDiagnosis[ft]]
+		// The expected cause (or "" for healthy) is always in labels (collected
+		// above via confLabel), so this index is guaranteed valid.
+		expIdx := labelToIdx[confLabel(ExpectedDiagnosis[ft])]
 		for _, t := range trials {
 			if t.Error != "" {
 				continue
 			}
-			// t.LikelyCause is always in labels (it was collected above), so
-			// this index is guaranteed valid.
-			predIdx := labelToIdx[t.LikelyCause]
+			// The predicted cause (or "" for NO_INCIDENT/UNDETERMINED) is
+			// always in labels, so this index is guaranteed valid.
+			predIdx := labelToIdx[confLabel(t.LikelyCause)]
 			mat[expIdx][predIdx]++
 		}
 		matrices[ft] = mat
@@ -776,7 +889,7 @@ func WriteCSV(trials []TrialResult, path string) error {
 	defer w.Flush()
 
 	header := []string{"trial_id", "fault_type", "seed", "injected_at", "diagnosed_at",
-		"detection_delay_ms", "likely_cause", "confidence", "correct_top1", "correct_top3", "error"}
+		"detection_delay_ms", "status", "likely_cause", "confidence", "correct_top1", "correct_top3", "error"}
 	if err := w.Write(header); err != nil {
 		return err
 	}
@@ -789,6 +902,7 @@ func WriteCSV(trials []TrialResult, path string) error {
 			t.InjectedAt.Format(time.RFC3339),
 			t.DiagnosedAt.Format(time.RFC3339),
 			fmt.Sprintf("%d", t.DetectionDelay.Milliseconds()),
+			string(t.Status),
 			t.LikelyCause,
 			t.Confidence,
 			fmt.Sprintf("%v", t.CorrectTop1),
@@ -937,11 +1051,15 @@ func WriteMarkdownReport(summary *EvaluationSummary, path string) error {
 			m.Trials, m.CompletedTrials, m.ErrorTrials, m.CompletionRate*100)
 		// The healthy FP rate is FP-count / completed healthy trials, matching
 		// OverallMetrics.FalsePositiveRate. The denominator is DetectedFP +
-		// DetectedTN (errored healthy trials are excluded from detection
-		// counters, so Trials would understate the rate). (DetectedPrecision
-		// for a healthy-only scenario is 0/FP, not the FP rate.)
-		fpRate := safeDiv(float64(m.DetectedFP), float64(m.DetectedFP+m.DetectedTN))
-		fmt.Fprintf(f, "False Positives (incident detected): %d | FP Rate: %.3f\n\n", m.DetectedFP, fpRate)
+		// DetectedTN + HealthyAbstentions (errored healthy trials are excluded
+		// from detection counters, so Trials would understate the rate).
+		// Abstentions (INCIDENT_UNDETERMINED) stay in the denominator but are
+		// NOT counted as false positives. (DetectedPrecision for a healthy-only
+		// scenario is 0/FP, not the FP rate.)
+		fpRate := safeDiv(float64(m.DetectedFP), float64(m.DetectedFP+m.DetectedTN+m.HealthyAbstentions))
+		fmt.Fprintf(f, "False Positives (incident determined): %d | Healthy Abstentions (undetermined): %d | Correct Negatives: %d\n",
+			m.DetectedFP, m.HealthyAbstentions, m.DetectedTN)
+		fmt.Fprintf(f, "FP Rate: %.3f\n\n", fpRate)
 	}
 
 	return nil

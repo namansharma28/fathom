@@ -30,7 +30,12 @@ func main() {
 		prom.SetModelSelector(cfg.ModelSelector)
 		log.Printf("model selector configured: %s", cfg.ModelSelector)
 	}
-	inv := engine.NewInvestigator(prom, cfg.AnomalyThreshold)
+
+	inv := engine.NewInvestigator(prom, engine.GateConfig{
+		AnomalyThreshold: cfg.AnomalyThreshold,
+		ZScoreThreshold:  cfg.ZScoreThreshold,
+		AbstentionMargin: cfg.AbstentionMargin,
+	})
 
 	// PostgreSQL is optional at boot: the API still serves investigations
 	// without persistence when the database is unreachable.

@@ -82,10 +82,13 @@ func NewTrialRunner(cfg EvaluationConfig) (*TrialRunner, error) {
 	}
 
 	// Fathom API runs on same host as Prometheus in deployment (port 8080)
-	// We construct the API URL from the Prometheus URL
+	// We construct the API URL from the Prometheus URL unless explicitly set.
 	apiBaseURL := cfg.PrometheusURL
 	if apiBaseURL == "http://localhost:9090" {
 		apiBaseURL = "http://localhost:8080"
+	}
+	if cfg.APIBaseURL != "" {
+		apiBaseURL = cfg.APIBaseURL
 	}
 	tr.apiClient = &APIClient{
 		baseURL: apiBaseURL,
@@ -342,6 +345,7 @@ func (tr *TrialRunner) runSingleTrial(ctx context.Context, faultType FaultType, 
 		InjectedAt:     injectedAt,
 		DiagnosedAt:    diagnosedAt,
 		DetectionDelay: detectionDelay,
+		Status:         diagnosis.Status,
 		LikelyCause:    diagnosis.LikelyCause,
 		Confidence:     diagnosis.Confidence,
 		Alternatives:   diagnosis.Alternatives,
@@ -353,14 +357,28 @@ func (tr *TrialRunner) runSingleTrial(ctx context.Context, faultType FaultType, 
 	if err != nil {
 		trial.Error = err.Error()
 	} else {
-		// Evaluate correctness — use exact normalized matching (same as aggregator)
+		// Evaluate correctness — Status is authoritative (same logic as the
+		// aggregator in CalculateScenarioMetrics).
 		expected := ExpectedDiagnosis[faultType]
-		trial.CorrectTop1 = (trial.LikelyCause == expected)
-		trial.CorrectTop3 = trial.CorrectTop1
-		for _, alt := range trial.Alternatives {
-			if normalizeDiagnosis(alt) == expected {
-				trial.CorrectTop3 = true
-				break
+		if faultType == FaultHealthy {
+			// Healthy trial is correct when no incident is determined
+			// (NO_INCIDENT or UNDETERMINED); DETERMINED = false positive.
+			trial.CorrectTop1 = trial.Status != engine.StatusIncidentDetermined
+			trial.CorrectTop3 = trial.CorrectTop1
+		} else {
+			// Fault trial: correct requires DETERMINED + matching cause (or
+			// reachable via alternatives). UNDETERMINED/NO_INCIDENT never credit.
+			if trial.Status == engine.StatusIncidentDetermined {
+				trial.CorrectTop1 = (trial.LikelyCause == expected)
+			}
+			trial.CorrectTop3 = trial.CorrectTop1
+			if trial.Status == engine.StatusIncidentDetermined {
+				for _, alt := range trial.Alternatives {
+					if normalizeDiagnosis(alt) == expected {
+						trial.CorrectTop3 = true
+						break
+					}
+				}
 			}
 		}
 	}

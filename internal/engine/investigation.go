@@ -11,17 +11,37 @@ import (
 	"github.com/grafene/fathom/internal/collector"
 )
 
+// GateConfig carries the detection-gate + abstention tuning knobs (Phase 4C.2)
+// that drive the two-stage diagnosis:
+//
+//   - AnomalyThreshold: the percentage-deviation clear threshold and the
+//     fallback used when a signal has no valid Z-score.
+//   - ZScoreThreshold: the absolute Z-score clear threshold (default 2.0 when
+//     left at 0 / negative — a non-positive value is never intentional).
+//   - AbstentionMargin: the Stage-2 gap below which the engine refuses to
+//     name a single root cause (default 0.10 when nil; pointer to 0.0 disables).
+type GateConfig struct {
+	AnomalyThreshold float64
+	ZScoreThreshold  float64
+	AbstentionMargin *float64
+}
+
 // Investigator executes a full investigation over an incident window.
 type Investigator struct {
 	client    *collector.PromClient
 	evaluator *HypothesisEvaluator
 }
 
-// NewInvestigator builds an investigator on top of a Prometheus client.
-func NewInvestigator(client *collector.PromClient, anomalyThreshold float64) *Investigator {
+// NewInvestigator builds an investigator on top of a Prometheus client, with
+// the detection-gate + abstention knobs from gate.
+func NewInvestigator(client *collector.PromClient, gate GateConfig) *Investigator {
 	return &Investigator{
-		client:    client,
-		evaluator: &HypothesisEvaluator{AnomalyThreshold: anomalyThreshold},
+		client: client,
+		evaluator: &HypothesisEvaluator{
+			AnomalyThreshold: gate.AnomalyThreshold,
+			ZScoreThreshold:  gate.ZScoreThreshold,
+			AbstentionMargin: gate.AbstentionMargin,
+		},
 	}
 }
 

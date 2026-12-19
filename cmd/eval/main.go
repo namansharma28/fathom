@@ -41,6 +41,7 @@ func main() {
 	flag.IntVar(&cfg.HealthyTrials, "healthy", cfg.HealthyTrials, "healthy-operation trials (false-positive baseline)")
 	flag.StringVar(&cfg.SimulatorURL, "simulator", cfg.SimulatorURL, "simulator base URL")
 	flag.StringVar(&cfg.PrometheusURL, "prometheus", cfg.PrometheusURL, "Prometheus / Fathom base URL")
+	flag.StringVar(&cfg.APIBaseURL, "api-base-url", cfg.APIBaseURL, "explicit Fathom API base URL (empty -> derive from -prometheus)")
 	flag.StringVar(&cfg.OutputDir, "out", cfg.OutputDir, "output directory for reports")
 	flag.Int64Var(&cfg.Seed, "seed", cfg.Seed, "random seed (-1 for time-based)")
 	flag.DurationVar(&cfg.InvestigationWindow, "investigation-window", cfg.InvestigationWindow, "incident window for investigations")

@@ -26,6 +26,20 @@ type Config struct {
 	BaselineWindow    time.Duration // how far back the baseline window extends
 	AnomalyThreshold  float64       // % deviation vs baseline considered anomalous
 	ScrapeStepSeconds int           // Prometheus query step size in seconds
+
+	// Phase 4C.2 detection gate + abstention:
+	//  - ZScoreThreshold: absolute Z-score above which a signal is clear
+	//    incident evidence. A signal's Z-score is |incidentMean-baselineMean|
+	//    / baselineStdDev; it is nil for pre-aggregated/histogram-sourced
+	//    signals (which have no distributional std-dev), in which case the
+	//    gate falls back to AnomalyThreshold on the % deviation.
+	//  - AbstentionMargin: minimum gap between the best and second-best
+	//    hypothesis confidence below which the engine refuses to name a single
+	//    root cause and reports INCIDENT_UNDETERMINED instead.
+	//    A nil pointer means "unconfigured" (default 0.10 applies);
+	//    a pointer to 0.0 means "explicitly disabled" (margin = 0, always assert).
+	ZScoreThreshold  float64
+	AbstentionMargin *float64
 }
 
 // Load reads configuration from the environment, applying sensible defaults.
@@ -40,6 +54,9 @@ func Load() *Config {
 		BaselineWindow:    durationOr("BASELINE_WINDOW", 10*time.Minute),
 		AnomalyThreshold:  floatOr("ANOMALY_THRESHOLD", 50.0),
 		ScrapeStepSeconds: intOr("SCRAPE_STEP_SECONDS", 5),
+
+		ZScoreThreshold:  floatOr("Z_SCORE_THRESHOLD", 2.0),
+		AbstentionMargin: floatPtrOr("ABSTENTION_MARGIN", 0.10),
 	}
 }
 
@@ -75,4 +92,15 @@ func intOr(key string, fallback int) int {
 		}
 	}
 	return fallback
+}
+
+func floatPtrOr(key string, fallback float64) *float64 {
+	if v := os.Getenv(key); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			return &f
+		}
+	}
+	// Return nil to signal "not explicitly configured" (will use fallback in evaluator).
+	// The evaluator distinguishes nil (unconfigured -> default) from *float64==0 (explicitly disabled).
+	return nil
 }

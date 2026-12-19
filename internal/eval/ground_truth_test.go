@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/grafene/fathom/internal/engine"
 )
 
 // ---------------------------------------------------------------------------
@@ -20,7 +22,7 @@ import (
 // ---------------------------------------------------------------------------
 
 func TestTrialResultDelayMarshalsAsMilliseconds(t *testing.T) {
-	tr := mkTrial(FaultQueueSpike, "X", "HIGH", 4500*time.Millisecond)
+	tr := mkTrial(FaultQueueSpike, "", "X", "HIGH", 4500*time.Millisecond)
 
 	data, err := json.Marshal(tr)
 	if err != nil {
@@ -48,9 +50,9 @@ func TestTrialResultDelayMarshalsAsMilliseconds(t *testing.T) {
 
 func TestScenarioMetricsDelaysMarshalAsMilliseconds(t *testing.T) {
 	trials := []TrialResult{
-		mkTrial(FaultQueueSpike, "X", "HIGH", 5*time.Second),
-		mkTrial(FaultQueueSpike, "X", "HIGH", 7*time.Second),
-		mkTrial(FaultQueueSpike, "X", "HIGH", 3*time.Second),
+		mkTrial(FaultQueueSpike, "", "X", "HIGH", 5*time.Second),
+		mkTrial(FaultQueueSpike, "", "X", "HIGH", 7*time.Second),
+		mkTrial(FaultQueueSpike, "", "X", "HIGH", 3*time.Second),
 	}
 	m := CalculateScenarioMetrics(FaultQueueSpike, trials)
 
@@ -94,7 +96,7 @@ func TestScenarioMetricsDelaysMarshalAsMilliseconds(t *testing.T) {
 // seconds.
 func TestEvaluationSummaryAllMsFieldsMarshalAsMilliseconds(t *testing.T) {
 	trials := []TrialResult{
-		mkTrial(FaultQueueSpike, "X", "HIGH", 5*time.Second),
+		mkTrial(FaultQueueSpike, "", "X", "HIGH", 5*time.Second),
 	}
 	summary := &EvaluationSummary{
 		Timestamp:   time.Now(),
@@ -144,11 +146,14 @@ func TestMarkdownReportHealthyFPRate(t *testing.T) {
 	// DetectedPrecision (which for a healthy-only scenario is 0/FP = 0.000).
 	trials := make([]TrialResult, 0, 10)
 	for i := 0; i < 10; i++ {
-		cause := "No Incident"
-		if i < 3 {
-			cause = ExpectedDiagnosis[FaultQueueSpike]
+		// Phase 4C.2: statuses drive classification — a healthy FP requires a
+		// DETERMINED status; NO_INCIDENT is the correct negative.
+		switch {
+		case i < 3:
+			trials = append(trials, mkTrial(FaultHealthy, engine.StatusIncidentDetermined, ExpectedDiagnosis[FaultQueueSpike], "HIGH", time.Second))
+		default:
+			trials = append(trials, mkTrial(FaultHealthy, engine.StatusNoIncident, "", "HIGH", time.Second))
 		}
-		trials = append(trials, mkTrial(FaultHealthy, cause, "HIGH", time.Second))
 	}
 	m := CalculateScenarioMetrics(FaultHealthy, trials)
 	if m.DetectedFP != 3 {
@@ -187,12 +192,12 @@ func TestMarkdownReportFPRExcludesErroredHealthyTrials(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		switch {
 		case i < 3:
-			// Detected a fault that was not injected → FP.
-			trials = append(trials, mkTrial(FaultHealthy, ExpectedDiagnosis[FaultQueueSpike], "HIGH", time.Second))
+			// Detected a fault that was not injected → FP (DETERMINED status).
+			trials = append(trials, mkTrial(FaultHealthy, engine.StatusIncidentDetermined, ExpectedDiagnosis[FaultQueueSpike], "HIGH", time.Second))
 		case i < 7:
-			trials = append(trials, mkTrial(FaultHealthy, "No Incident", "HIGH", time.Second))
+			trials = append(trials, mkTrial(FaultHealthy, engine.StatusNoIncident, "", "HIGH", time.Second))
 		default:
-			tr := mkTrial(FaultHealthy, "", "HIGH", 0)
+			tr := mkTrial(FaultHealthy, "", "", "HIGH", 0)
 			tr.Error = "ground-truth assertion failed: simulated error"
 			trials = append(trials, tr)
 		}
@@ -246,9 +251,9 @@ func TestCalibrationExactMatching(t *testing.T) {
 	// string ("Request Queue Saturation (confidence 50%)") must NOT be
 	// credited by the substring match the old code used.
 	trials := []TrialResult{
-		mkTrial(FaultQueueSpike, "KV Cache Exhaustion & Request Preemption", "HIGH", time.Second,
+		mkTrial(FaultQueueSpike, engine.StatusIncidentDetermined, "KV Cache Exhaustion & Request Preemption", "HIGH", time.Second,
 			"Request Queue Saturation (confidence 50%)"),
-		mkTrial(FaultQueueSpike, expected, "HIGH", time.Second),
+		mkTrial(FaultQueueSpike, engine.StatusIncidentDetermined, expected, "HIGH", time.Second),
 	}
 
 	points := computeCalibration(trials, FaultQueueSpike)
@@ -372,6 +377,54 @@ func newTestRunner(t *testing.T, sim *stubSimulator) *TrialRunner {
 	tr.simClient.baseURL = server.URL
 	tr.apiClient.baseURL = server.URL
 	return tr
+}
+
+// TestNewTrialRunnerAPIBaseURL pins down how the Fathom API base URL is
+// derived at construction time:
+//  1. the historical special case (PrometheusURL == localhost:9090 maps to
+//     localhost:8080) is preserved, because existing callers rely on it;
+//  2. an explicit APIBaseURL always wins, so a frozen benchmark can point at
+//     a freshly built backend on a non-default port.
+func TestNewTrialRunnerAPIBaseURL(t *testing.T) {
+	tests := []struct {
+		name          string
+		prometheusURL string
+		apiBaseURL    string
+		want          string
+	}{
+		{
+			name:          "localhost prometheus derives default API URL",
+			prometheusURL: "http://localhost:9090",
+			apiBaseURL:    "",
+			want:          "http://localhost:8080",
+		},
+		{
+			name:          "non-localhost prometheus is used verbatim",
+			prometheusURL: "http://prometheus.internal:9090",
+			apiBaseURL:    "",
+			want:          "http://prometheus.internal:9090",
+		},
+		{
+			name:          "explicit APIBaseURL overrides derived URL",
+			prometheusURL: "http://localhost:9090",
+			apiBaseURL:    "http://localhost:8083",
+			want:          "http://localhost:8083",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tr, err := NewTrialRunner(EvaluationConfig{
+				PrometheusURL: tt.prometheusURL,
+				APIBaseURL:    tt.apiBaseURL,
+			})
+			if err != nil {
+				t.Fatalf("NewTrialRunner: %v", err)
+			}
+			if tr.apiClient.baseURL != tt.want {
+				t.Errorf("apiClient.baseURL = %q, want %q", tr.apiClient.baseURL, tt.want)
+			}
+		})
+	}
 }
 
 func TestRunnerGroundTruthMissingFaultIDFailsTrialByDefault(t *testing.T) {

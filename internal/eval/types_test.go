@@ -7,10 +7,15 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/grafene/fathom/internal/engine"
 )
 
-// mkTrial builds a TrialResult for testing.
-func mkTrial(fault FaultType, likelyCause, conf string, delay time.Duration, alts ...string) TrialResult {
+// mkTrial builds a TrialResult for testing. The status parameter is the
+// authoritative classification (Phase 4C.2): LikelyCause is only meaningful
+// when status is INCIDENT_DETERMINED; an empty untyped status ("") models a
+// trial whose diagnosis carried no status at all.
+func mkTrial(fault FaultType, status engine.DiagnosisStatus, likelyCause, conf string, delay time.Duration, alts ...string) TrialResult {
 	return TrialResult{
 		TrialID:        1,
 		FaultType:      fault,
@@ -18,6 +23,7 @@ func mkTrial(fault FaultType, likelyCause, conf string, delay time.Duration, alt
 		InjectedAt:     time.Now().Add(-delay),
 		DiagnosedAt:    time.Now(),
 		DetectionDelay: delay,
+		Status:         status,
 		LikelyCause:    likelyCause,
 		Confidence:     conf,
 		Alternatives:   alts,
@@ -27,10 +33,10 @@ func mkTrial(fault FaultType, likelyCause, conf string, delay time.Duration, alt
 func TestCalculateScenarioMetricsFaultScenario(t *testing.T) {
 	expected := ExpectedDiagnosis[FaultQueueSpike]
 	trials := []TrialResult{
-		mkTrial(FaultQueueSpike, expected, "HIGH", 5*time.Second),
-		mkTrial(FaultQueueSpike, expected, "HIGH", 7*time.Second),
-		mkTrial(FaultQueueSpike, ExpectedDiagnosis[FaultKVExhaustion], "MEDIUM", 3*time.Second), // wrong positive
-		mkTrial(FaultQueueSpike, "No Incident", "LOW", 2*time.Second),                           // miss
+		mkTrial(FaultQueueSpike, engine.StatusIncidentDetermined, expected, "HIGH", 5*time.Second),
+		mkTrial(FaultQueueSpike, engine.StatusIncidentDetermined, expected, "HIGH", 7*time.Second),
+		mkTrial(FaultQueueSpike, engine.StatusIncidentDetermined, ExpectedDiagnosis[FaultKVExhaustion], "MEDIUM", 3*time.Second), // wrong positive
+		mkTrial(FaultQueueSpike, engine.StatusNoIncident, "", "LOW", 2*time.Second),                                              // miss
 	}
 
 	m := CalculateScenarioMetrics(FaultQueueSpike, trials)
@@ -53,7 +59,7 @@ func TestCalculateScenarioMetricsFaultScenario(t *testing.T) {
 		t.Errorf("DetectedFP = %d, want 0", m.DetectedFP)
 	}
 	if m.DetectedFN != 1 {
-		t.Errorf("DetectedFN = %d, want 1 (1 trial with 'No Incident')", m.DetectedFN)
+		t.Errorf("DetectedFN = %d, want 1 (1 trial with NO_INCIDENT status)", m.DetectedFN)
 	}
 	if m.DetectedTN != 0 {
 		t.Errorf("DetectedTN = %d, want 0", m.DetectedTN)
@@ -106,9 +112,9 @@ func TestCalculateScenarioMetricsFaultScenario(t *testing.T) {
 
 func TestCalculateScenarioMetricsHealthy(t *testing.T) {
 	trials := []TrialResult{
-		mkTrial(FaultHealthy, "No Incident", "HIGH", 1*time.Second),
-		mkTrial(FaultHealthy, "No Incident", "MEDIUM", 1*time.Second),
-		mkTrial(FaultHealthy, ExpectedDiagnosis[FaultQueueSpike], "HIGH", 1*time.Second), // false positive
+		mkTrial(FaultHealthy, engine.StatusNoIncident, "", "HIGH", 1*time.Second),
+		mkTrial(FaultHealthy, engine.StatusNoIncident, "", "MEDIUM", 1*time.Second),
+		mkTrial(FaultHealthy, engine.StatusIncidentDetermined, ExpectedDiagnosis[FaultQueueSpike], "HIGH", 1*time.Second), // false positive
 	}
 
 	m := CalculateScenarioMetrics(FaultHealthy, trials)
@@ -142,9 +148,9 @@ func TestCalculateScenarioMetricsHealthy(t *testing.T) {
 
 func TestCalculateScenarioMetricsErrorTrialsSkipped(t *testing.T) {
 	trials := []TrialResult{
-		mkTrial(FaultQueueSpike, ExpectedDiagnosis[FaultQueueSpike], "HIGH", 5*time.Second),
+		mkTrial(FaultQueueSpike, engine.StatusIncidentDetermined, ExpectedDiagnosis[FaultQueueSpike], "HIGH", 5*time.Second),
 	}
-	broken := mkTrial(FaultQueueSpike, "", "", 0)
+	broken := mkTrial(FaultQueueSpike, "", "", "", 0)
 	broken.Error = "connection refused"
 	trials = append(trials, broken)
 
@@ -176,7 +182,7 @@ func TestCalculateScenarioMetricsErrorTrialsSkipped(t *testing.T) {
 }
 
 func TestCalculateScenarioMetricsTop3ViaAlternatives(t *testing.T) {
-	trial := mkTrial(FaultKVExhaustion, ExpectedDiagnosis[FaultQueueSpike], "MEDIUM", 4*time.Second,
+	trial := mkTrial(FaultKVExhaustion, engine.StatusIncidentDetermined, ExpectedDiagnosis[FaultQueueSpike], "MEDIUM", 4*time.Second,
 		"KV Cache Exhaustion & Request Preemption (confidence 22%)")
 
 	m := CalculateScenarioMetrics(FaultKVExhaustion, []TrialResult{trial})
@@ -277,10 +283,10 @@ func TestConfidenceToProb(t *testing.T) {
 func TestComputeCalibration(t *testing.T) {
 	expected := ExpectedDiagnosis[FaultQueueSpike]
 	trials := []TrialResult{
-		mkTrial(FaultQueueSpike, expected, "HIGH", 1*time.Second),
-		mkTrial(FaultQueueSpike, expected, "HIGH", 1*time.Second),
-		mkTrial(FaultQueueSpike, ExpectedDiagnosis[FaultKVExhaustion], "HIGH", 1*time.Second), // HIGH wrong
-		mkTrial(FaultQueueSpike, expected, "LOW", 1*time.Second),                              // LOW correct
+		mkTrial(FaultQueueSpike, engine.StatusIncidentDetermined, expected, "HIGH", 1*time.Second),
+		mkTrial(FaultQueueSpike, engine.StatusIncidentDetermined, expected, "HIGH", 1*time.Second),
+		mkTrial(FaultQueueSpike, engine.StatusIncidentDetermined, ExpectedDiagnosis[FaultKVExhaustion], "HIGH", 1*time.Second), // HIGH wrong
+		mkTrial(FaultQueueSpike, engine.StatusIncidentDetermined, expected, "LOW", 1*time.Second),                              // LOW correct
 	}
 
 	points := computeCalibration(trials, FaultQueueSpike)
@@ -425,12 +431,12 @@ func TestBuildConfusionMatrix(t *testing.T) {
 
 	trialsByFault := map[FaultType][]TrialResult{
 		FaultQueueSpike: {
-			mkTrial(FaultQueueSpike, queue, "HIGH", time.Second),
-			mkTrial(FaultQueueSpike, kv, "MEDIUM", time.Second),
+			mkTrial(FaultQueueSpike, engine.StatusIncidentDetermined, queue, "HIGH", time.Second),
+			mkTrial(FaultQueueSpike, engine.StatusIncidentDetermined, kv, "MEDIUM", time.Second),
 		},
 		FaultKVExhaustion: {
-			mkTrial(FaultKVExhaustion, kv, "HIGH", time.Second),
-			mkTrial(FaultKVExhaustion, "No Incident", "LOW", time.Second),
+			mkTrial(FaultKVExhaustion, engine.StatusIncidentDetermined, kv, "HIGH", time.Second),
+			mkTrial(FaultKVExhaustion, engine.StatusNoIncident, "", "LOW", time.Second),
 		},
 	}
 
@@ -492,7 +498,7 @@ func TestWriteJSON(t *testing.T) {
 
 func TestWriteCSV(t *testing.T) {
 	trials := []TrialResult{
-		mkTrial(FaultQueueSpike, ExpectedDiagnosis[FaultQueueSpike], "HIGH", 5*time.Second),
+		mkTrial(FaultQueueSpike, engine.StatusIncidentDetermined, ExpectedDiagnosis[FaultQueueSpike], "HIGH", 5*time.Second),
 	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "trials.csv")
@@ -614,7 +620,7 @@ func TestCalculateScenarioMetricsZeroValidTrials(t *testing.T) {
 func TestCalculateScenarioMetricsWrongRootCauseButDetected(t *testing.T) {
 	trials := []TrialResult{
 		// Correct incident detection, wrong root cause
-		mkTrial(FaultQueueSpike, ExpectedDiagnosis[FaultKVExhaustion], "HIGH", 5*time.Second),
+		mkTrial(FaultQueueSpike, engine.StatusIncidentDetermined, ExpectedDiagnosis[FaultKVExhaustion], "HIGH", 5*time.Second),
 	}
 
 	m := CalculateScenarioMetrics(FaultQueueSpike, trials)
@@ -646,9 +652,9 @@ func TestCalculateScenarioMetricsWrongRootCauseButDetected(t *testing.T) {
 // that report a false positive incident.
 func TestCalculateScenarioMetricsHealthyFalsePositive(t *testing.T) {
 	trials := []TrialResult{
-		mkTrial(FaultHealthy, ExpectedDiagnosis[FaultQueueSpike], "HIGH", 1*time.Second),
-		mkTrial(FaultHealthy, ExpectedDiagnosis[FaultKVExhaustion], "MEDIUM", 1*time.Second),
-		mkTrial(FaultHealthy, "No Incident", "LOW", 1*time.Second),
+		mkTrial(FaultHealthy, engine.StatusIncidentDetermined, ExpectedDiagnosis[FaultQueueSpike], "HIGH", 1*time.Second),
+		mkTrial(FaultHealthy, engine.StatusIncidentDetermined, ExpectedDiagnosis[FaultKVExhaustion], "MEDIUM", 1*time.Second),
+		mkTrial(FaultHealthy, engine.StatusNoIncident, "", "LOW", 1*time.Second),
 	}
 
 	m := CalculateScenarioMetrics(FaultHealthy, trials)
@@ -713,7 +719,7 @@ func TestTop3MatchingNoSubstringFalseMatch(t *testing.T) {
 	// This test ensures we use exact normalized matching.
 
 	// Alternative with a SHORTER name that is a substring of expected
-	trial := mkTrial(FaultQueueSpike, "Wrong Diagnosis", "MEDIUM", 4*time.Second,
+	trial := mkTrial(FaultQueueSpike, engine.StatusIncidentDetermined, "Wrong Diagnosis", "MEDIUM", 4*time.Second,
 		"Queue (confidence 22%)") // "Queue" is substring of expected
 
 	m := CalculateScenarioMetrics(FaultQueueSpike, []TrialResult{trial})
@@ -724,7 +730,7 @@ func TestTop3MatchingNoSubstringFalseMatch(t *testing.T) {
 	}
 
 	// But exact match should work
-	trial2 := mkTrial(FaultQueueSpike, "Wrong Diagnosis", "MEDIUM", 4*time.Second,
+	trial2 := mkTrial(FaultQueueSpike, engine.StatusIncidentDetermined, "Wrong Diagnosis", "MEDIUM", 4*time.Second,
 		"Inference Request Queue Saturation (confidence 22%)")
 
 	m2 := CalculateScenarioMetrics(FaultQueueSpike, []TrialResult{trial2})
@@ -879,16 +885,24 @@ func TestDetectionDelayDocumentation(t *testing.T) {
 
 // runnerTop3Matching mirrors the runner's Top-3 evaluation logic
 // (internal/eval/runner.go, runSingleTrial) so tests can verify runner and
-// aggregator produce identical results. If the runner's logic changes without
-// this helper changing too, the parity test below fails.
-func runnerTop3Matching(likelyCause string, alternatives []string, fault FaultType) (correctTop1, correctTop3 bool) {
+// aggregator produce identical results. Status is the authoritative
+// classification (Phase 4C.2): a trial is only ever "correct" when it is
+// DETERMINED AND the cause matches (or is reachable via alternatives);
+// NO_INCIDENT / UNDETERMINED / empty-status trials have no asserted cause and
+// are never credited. If the runner's logic changes without this helper
+// changing too, the parity test below fails.
+func runnerTop3Matching(status engine.DiagnosisStatus, likelyCause string, alternatives []string, fault FaultType) (correctTop1, correctTop3 bool) {
 	expected := ExpectedDiagnosis[fault]
-	correctTop1 = (likelyCause == expected)
-	correctTop3 = correctTop1
-	for _, alt := range alternatives {
-		if normalizeDiagnosis(alt) == expected {
-			correctTop3 = true
-			break
+	correctTop1 = false
+	correctTop3 = false
+	if status == engine.StatusIncidentDetermined {
+		correctTop1 = (likelyCause == expected)
+		correctTop3 = correctTop1
+		for _, alt := range alternatives {
+			if normalizeDiagnosis(alt) == expected {
+				correctTop3 = true
+				break
+			}
 		}
 	}
 	return correctTop1, correctTop3
@@ -901,27 +915,30 @@ func TestRunnerAggregatorTop3Parity(t *testing.T) {
 	expected := ExpectedDiagnosis[FaultQueueSpike]
 	cases := []struct {
 		name         string
+		status       engine.DiagnosisStatus
 		likelyCause  string
 		alternatives []string
 	}{
-		{"exact match", expected, nil},
-		{"exact match with confidence suffix", expected + " (confidence 85%)", nil},
-		{"match in alternatives", "Wrong Diagnosis", []string{expected + " (confidence 22%)"}},
-		{"no match", "Wrong Diagnosis", nil},
-		{"no match in alternatives", "Wrong Diagnosis", []string{"Other Diagnosis (confidence 10%)"}},
-		{"substring must NOT match", "Wrong Diagnosis", []string{"Queue (confidence 22%)"}},
-		{"expected is substring of alternative must NOT match", "Wrong Diagnosis", []string{expected + " - Extended Name (confidence 30%)"}},
-		{"empty prediction", "", []string{expected}},
-		{"no incident prediction", "No Incident", []string{expected}},
+		{"exact match", engine.StatusIncidentDetermined, expected, nil},
+		{"exact match with confidence suffix", engine.StatusIncidentDetermined, expected + " (confidence 85%)", nil},
+		{"match in alternatives", engine.StatusIncidentDetermined, "Wrong Diagnosis", []string{expected + " (confidence 22%)"}},
+		{"no match", engine.StatusIncidentDetermined, "Wrong Diagnosis", nil},
+		{"no match in alternatives", engine.StatusIncidentDetermined, "Wrong Diagnosis", []string{"Other Diagnosis (confidence 10%)"}},
+		{"substring must NOT match", engine.StatusIncidentDetermined, "Wrong Diagnosis", []string{"Queue (confidence 22%)"}},
+		{"expected is substring of alternative must NOT match", engine.StatusIncidentDetermined, "Wrong Diagnosis", []string{expected + " - Extended Name (confidence 30%)"}},
+		// Phase 4C.2: non-determined trials assert no cause, so the runner must
+		// not credit Top-1/Top-3 even when alternatives would match.
+		{"no incident prediction", engine.StatusNoIncident, "", []string{expected}},
+		{"undetermined prediction", engine.StatusIncidentUndetermined, "", []string{expected}},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			// Runner path (mirror of runSingleTrial logic)
-			runnerTop1, runnerTop3 := runnerTop3Matching(tc.likelyCause, tc.alternatives, FaultQueueSpike)
+			runnerTop1, runnerTop3 := runnerTop3Matching(tc.status, tc.likelyCause, tc.alternatives, FaultQueueSpike)
 
 			// Aggregator path
-			trial := mkTrial(FaultQueueSpike, tc.likelyCause, "HIGH", time.Second, tc.alternatives...)
+			trial := mkTrial(FaultQueueSpike, tc.status, tc.likelyCause, "HIGH", time.Second, tc.alternatives...)
 			m := CalculateScenarioMetrics(FaultQueueSpike, []TrialResult{trial})
 			aggTop1 := m.Top1Accuracy == 1
 			aggTop3 := m.Top3Accuracy == 1
@@ -944,7 +961,7 @@ func TestRunnerTop3SubstringNotCorrect(t *testing.T) {
 
 	// "Queue" is a substring of "Inference Request Queue Saturation" — under
 	// the old contains() logic this would have been counted correct.
-	top1, top3 := runnerTop3Matching("Wrong Diagnosis", []string{"Queue (confidence 22%)"}, FaultQueueSpike)
+	top1, top3 := runnerTop3Matching(engine.StatusIncidentDetermined, "Wrong Diagnosis", []string{"Queue (confidence 22%)"}, FaultQueueSpike)
 	if top1 {
 		t.Error("Top-1 should be false for wrong diagnosis")
 	}
@@ -954,17 +971,124 @@ func TestRunnerTop3SubstringNotCorrect(t *testing.T) {
 
 	// A strict superstring of the expected name must also not match
 	// (matching is exact-identity, not containment).
-	top1, top3 = runnerTop3Matching("Wrong Diagnosis", []string{expected + " with extra words (confidence 40%)"}, FaultQueueSpike)
+	top1, top3 = runnerTop3Matching(engine.StatusIncidentDetermined, "Wrong Diagnosis", []string{expected + " with extra words (confidence 40%)"}, FaultQueueSpike)
 	if top1 || top3 {
 		t.Error("Top-3 must be false: superstring of expected name must not match")
 	}
 
 	// Sanity: the exact expected name (with confidence suffix stripped) matches.
-	top1, top3 = runnerTop3Matching("Wrong Diagnosis", []string{expected + " (confidence 30%)"}, FaultQueueSpike)
+	top1, top3 = runnerTop3Matching(engine.StatusIncidentDetermined, "Wrong Diagnosis", []string{expected + " (confidence 30%)"}, FaultQueueSpike)
 	if top1 {
 		t.Error("Top-1 should be false (match came from alternatives)")
 	}
 	if !top3 {
 		t.Error("Top-3 should be true for exact normalized alternative match")
+	}
+}
+
+// TestPhase4C2SixCaseClassification pins the six-case diagnosis contract that
+// Phase 4C.2 froze: binary detection is status-keyed (detected =
+// DETERMINED or UNDETERMINED), and multiclass root-cause credit requires
+// DETERMINED + a matching cause. These are regression tests for the audit
+// and must not be loosened.
+func TestPhase4C2SixCaseClassification(t *testing.T) {
+	cases := []struct {
+		name   string
+		fault  FaultType
+		status engine.DiagnosisStatus
+		likely string
+		// expected binary counters
+		etp, efp, etn, efn int
+		eAbstain, eUndet   int
+		// expected multiclass / top-k counters (fault scenarios only)
+		ectp, ecfp, ecfn int
+		etop1, etop3     float64
+		eDetTop1         float64
+	}{
+		{ // 1. Healthy + NO_INCIDENT = correct negative (TN)
+			name:   "healthy no incident is TN",
+			fault:  FaultHealthy,
+			status: engine.StatusNoIncident,
+			etn:    1,
+		},
+		{ // 2. Healthy + UNDETERMINED = healthy abstention, NOT a FP
+			name:     "healthy undetermined is abstention",
+			fault:    FaultHealthy,
+			status:   engine.StatusIncidentUndetermined,
+			eAbstain: 1,
+		},
+		{ // 3. Healthy + DETERMINED = FP
+			name:   "healthy determined is FP",
+			fault:  FaultHealthy,
+			status: engine.StatusIncidentDetermined,
+			likely: ExpectedDiagnosis[FaultQueueSpike],
+			efp:    1,
+		},
+		{ // 4. Fault + NO_INCIDENT = FN (and missed root cause)
+			name:   "fault no incident is FN",
+			fault:  FaultQueueSpike,
+			status: engine.StatusNoIncident,
+			efn:    1,
+			ecfn:   1,
+			etop1:  0, etop3: 0,
+		},
+		{ // 5. Fault + UNDETERMINED = detected (binary TP) but NOT a correct
+			//    root-cause call (multiclass not-TP, Top-k = 0)
+			name:   "fault undetermined is binary TP but multiclass miss",
+			fault:  FaultQueueSpike,
+			status: engine.StatusIncidentUndetermined,
+			etp:    1,
+			eUndet: 1,
+			ecfn:   1,
+			etop1:  0, etop3: 0,
+		},
+		{ // 6. Fault + DETERMINED + correct cause = correct diagnosis (TP)
+			name:   "fault determined correct cause is TP",
+			fault:  FaultQueueSpike,
+			status: engine.StatusIncidentDetermined,
+			likely: ExpectedDiagnosis[FaultQueueSpike],
+			etp:    1,
+			ectp:   1,
+			etop1:  1, etop3: 1,
+			eDetTop1: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			trial := mkTrial(tc.fault, tc.status, tc.likely, "HIGH", time.Second)
+			m := CalculateScenarioMetrics(tc.fault, []TrialResult{trial})
+
+			if m.DetectedTP != tc.etp || m.DetectedFP != tc.efp ||
+				m.DetectedTN != tc.etn || m.DetectedFN != tc.efn {
+				t.Errorf("binary counters = TP %d / FP %d / TN %d / FN %d; want %d / %d / %d / %d",
+					m.DetectedTP, m.DetectedFP, m.DetectedTN, m.DetectedFN,
+					tc.etp, tc.efp, tc.etn, tc.efn)
+			}
+			if m.HealthyAbstentions != tc.eAbstain {
+				t.Errorf("HealthyAbstentions = %d; want %d", m.HealthyAbstentions, tc.eAbstain)
+			}
+			if m.FaultUndetermined != tc.eUndet {
+				t.Errorf("FaultUndetermined = %d; want %d", m.FaultUndetermined, tc.eUndet)
+			}
+
+			// Multiclass + top-k only matter on fault scenarios.
+			if tc.fault != FaultHealthy {
+				if m.ClassifiedTP != tc.ectp || m.ClassifiedFP != tc.ecfp || m.ClassifiedFN != tc.ecfn {
+					t.Errorf("classified = TP %d / FP %d / FN %d; want %d / %d / %d",
+						m.ClassifiedTP, m.ClassifiedFP, m.ClassifiedFN,
+						tc.ectp, tc.ecfp, tc.ecfn)
+				}
+				if m.Top1Accuracy != tc.etop1 {
+					t.Errorf("Top1Accuracy = %v; want %v", m.Top1Accuracy, tc.etop1)
+				}
+				if m.Top3Accuracy != tc.etop3 {
+					t.Errorf("Top3Accuracy = %v; want %v", m.Top3Accuracy, tc.etop3)
+				}
+				if m.DeterminedTop1Accuracy != tc.eDetTop1 {
+					t.Errorf("DeterminedTop1Accuracy = %v; want %v", m.DeterminedTop1Accuracy, tc.eDetTop1)
+				}
+			}
+		})
 	}
 }
