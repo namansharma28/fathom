@@ -116,6 +116,8 @@ func (inv *Investigator) Investigate(ctx context.Context, req Request) (*Result,
 		collector.SignalGPUUtil,
 		collector.SignalGPUMemUsed,
 		collector.SignalGPUTemp,
+		collector.SignalAvgPrompt,
+		collector.SignalArrivalRate,
 	}
 
 	step := 5 * time.Second

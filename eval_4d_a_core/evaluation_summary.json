@@ -1,0 +1,462 @@
+{
+  "timestamp": "2026-12-20T22:29:44.740104819+05:30",
+  "simulator_version": "0.1.0",
+  "total_trials": 150,
+  "scenario_metrics": {
+    "config_regression": {
+      "fault_type": "config_regression",
+      "trials": 30,
+      "completed_trials": 30,
+      "error_trials": 0,
+      "completion_rate": 1,
+      "detected_tp": 30,
+      "detected_fp": 0,
+      "detected_tn": 0,
+      "detected_fn": 0,
+      "detected_precision": 1,
+      "detected_recall": 1,
+      "detected_f1": 1,
+      "classified_tp": 8,
+      "classified_fp": 13,
+      "classified_fn": 9,
+      "classified_precision": 0.38095238095238093,
+      "classified_recall": 0.47058823529411764,
+      "classified_f1": 0.42105263157894735,
+      "top1_accuracy": 0.26666666666666666,
+      "top3_accuracy": 0.7,
+      "determined_top1_accuracy": 0.38095238095238093,
+      "status_counts": {
+        "INCIDENT_DETERMINED": 21,
+        "INCIDENT_UNDETERMINED": 9,
+        "NO_INCIDENT": 0
+      },
+      "healthy_abstentions": 0,
+      "fault_undetermined": 9,
+      "mean_detection_delay_ms": 3140.774249,
+      "median_detection_delay_ms": 3072.007643,
+      "p95_detection_delay_ms": 4082.169548,
+      "confidence_distribution": {
+        "HIGH": 0,
+        "LOW": 16,
+        "MEDIUM": 14
+      },
+      "calibration_curve": [
+        {
+          "confidence_tier": "MEDIUM",
+          "predicted_probability": 0.6,
+          "empirical_accuracy": 1,
+          "count": 14
+        },
+        {
+          "confidence_tier": "LOW",
+          "predicted_probability": 0.25,
+          "empirical_accuracy": 0.4375,
+          "count": 16
+        }
+      ]
+    },
+    "healthy": {
+      "fault_type": "healthy",
+      "trials": 30,
+      "completed_trials": 30,
+      "error_trials": 0,
+      "completion_rate": 1,
+      "detected_tp": 0,
+      "detected_fp": 16,
+      "detected_tn": 3,
+      "detected_fn": 0,
+      "detected_precision": 0,
+      "detected_recall": 0,
+      "detected_f1": 0,
+      "classified_tp": 0,
+      "classified_fp": 0,
+      "classified_fn": 0,
+      "classified_precision": 0,
+      "classified_recall": 0,
+      "classified_f1": 0,
+      "top1_accuracy": 0,
+      "top3_accuracy": 0,
+      "determined_top1_accuracy": 0,
+      "status_counts": {
+        "INCIDENT_DETERMINED": 16,
+        "INCIDENT_UNDETERMINED": 11,
+        "NO_INCIDENT": 3
+      },
+      "healthy_abstentions": 11,
+      "fault_undetermined": 0,
+      "mean_detection_delay_ms": 3170.03729,
+      "median_detection_delay_ms": 3068.814647,
+      "p95_detection_delay_ms": 4079.144545,
+      "confidence_distribution": {
+        "HIGH": 0,
+        "LOW": 30,
+        "MEDIUM": 0
+      },
+      "calibration_curve": [
+        {
+          "confidence_tier": "LOW",
+          "predicted_probability": 0.25,
+          "empirical_accuracy": 0.4666666666666667,
+          "count": 30
+        }
+      ]
+    },
+    "kv_exhaustion": {
+      "fault_type": "kv_exhaustion",
+      "trials": 30,
+      "completed_trials": 30,
+      "error_trials": 0,
+      "completion_rate": 1,
+      "detected_tp": 30,
+      "detected_fp": 0,
+      "detected_tn": 0,
+      "detected_fn": 0,
+      "detected_precision": 1,
+      "detected_recall": 1,
+      "detected_f1": 1,
+      "classified_tp": 23,
+      "classified_fp": 1,
+      "classified_fn": 6,
+      "classified_precision": 0.9583333333333334,
+      "classified_recall": 0.7931034482758621,
+      "classified_f1": 0.8679245283018867,
+      "top1_accuracy": 0.7666666666666667,
+      "top3_accuracy": 0.8,
+      "determined_top1_accuracy": 0.9583333333333334,
+      "status_counts": {
+        "INCIDENT_DETERMINED": 24,
+        "INCIDENT_UNDETERMINED": 6,
+        "NO_INCIDENT": 0
+      },
+      "healthy_abstentions": 0,
+      "fault_undetermined": 6,
+      "mean_detection_delay_ms": 2971.603345,
+      "median_detection_delay_ms": 3071.251071,
+      "p95_detection_delay_ms": 4078.058455,
+      "confidence_distribution": {
+        "HIGH": 0,
+        "LOW": 7,
+        "MEDIUM": 23
+      },
+      "calibration_curve": [
+        {
+          "confidence_tier": "MEDIUM",
+          "predicted_probability": 0.6,
+          "empirical_accuracy": 1,
+          "count": 23
+        },
+        {
+          "confidence_tier": "LOW",
+          "predicted_probability": 0.25,
+          "empirical_accuracy": 0.14285714285714285,
+          "count": 7
+        }
+      ]
+    },
+    "prompt_burst": {
+      "fault_type": "prompt_burst",
+      "trials": 30,
+      "completed_trials": 30,
+      "error_trials": 0,
+      "completion_rate": 1,
+      "detected_tp": 30,
+      "detected_fp": 0,
+      "detected_tn": 0,
+      "detected_fn": 0,
+      "detected_precision": 1,
+      "detected_recall": 1,
+      "detected_f1": 1,
+      "classified_tp": 12,
+      "classified_fp": 5,
+      "classified_fn": 13,
+      "classified_precision": 0.7058823529411765,
+      "classified_recall": 0.48,
+      "classified_f1": 0.5714285714285713,
+      "top1_accuracy": 0.4,
+      "top3_accuracy": 0.5666666666666667,
+      "determined_top1_accuracy": 0.7058823529411765,
+      "status_counts": {
+        "INCIDENT_DETERMINED": 17,
+        "INCIDENT_UNDETERMINED": 13,
+        "NO_INCIDENT": 0
+      },
+      "healthy_abstentions": 0,
+      "fault_undetermined": 13,
+      "mean_detection_delay_ms": 3337.619656,
+      "median_detection_delay_ms": 3074.232664,
+      "p95_detection_delay_ms": 4074.110348,
+      "confidence_distribution": {
+        "HIGH": 0,
+        "LOW": 30,
+        "MEDIUM": 0
+      },
+      "calibration_curve": [
+        {
+          "confidence_tier": "LOW",
+          "predicted_probability": 0.25,
+          "empirical_accuracy": 0.5666666666666667,
+          "count": 30
+        }
+      ]
+    },
+    "queue_spike": {
+      "fault_type": "queue_spike",
+      "trials": 30,
+      "completed_trials": 30,
+      "error_trials": 0,
+      "completion_rate": 1,
+      "detected_tp": 30,
+      "detected_fp": 0,
+      "detected_tn": 0,
+      "detected_fn": 0,
+      "detected_precision": 1,
+      "detected_recall": 1,
+      "detected_f1": 1,
+      "classified_tp": 27,
+      "classified_fp": 2,
+      "classified_fn": 1,
+      "classified_precision": 0.9310344827586207,
+      "classified_recall": 0.9642857142857143,
+      "classified_f1": 0.9473684210526316,
+      "top1_accuracy": 0.9,
+      "top3_accuracy": 0.9666666666666667,
+      "determined_top1_accuracy": 0.9310344827586207,
+      "status_counts": {
+        "INCIDENT_DETERMINED": 29,
+        "INCIDENT_UNDETERMINED": 1,
+        "NO_INCIDENT": 0
+      },
+      "healthy_abstentions": 0,
+      "fault_undetermined": 1,
+      "mean_detection_delay_ms": 2938.993992,
+      "median_detection_delay_ms": 3070.557806,
+      "p95_detection_delay_ms": 4082.910053,
+      "confidence_distribution": {
+        "HIGH": 0,
+        "LOW": 30,
+        "MEDIUM": 0
+      },
+      "calibration_curve": [
+        {
+          "confidence_tier": "LOW",
+          "predicted_probability": 0.25,
+          "empirical_accuracy": 0.9666666666666667,
+          "count": 30
+        }
+      ]
+    }
+  },
+  "overall_metrics": {
+    "macro_detected_precision": 1,
+    "macro_detected_recall": 1,
+    "macro_detected_f1": 1,
+    "micro_detected_precision": 1,
+    "micro_detected_recall": 1,
+    "micro_detected_f1": 1,
+    "macro_classified_precision": 0.7440506374963779,
+    "macro_classified_recall": 0.6769943494639236,
+    "macro_classified_f1": 0.7019435380905092,
+    "micro_classified_precision": 0.7692307692307693,
+    "micro_classified_recall": 0.7070707070707071,
+    "micro_classified_f1": 0.736842105263158,
+    "overall_top1_accuracy": 0.5833333333333334,
+    "overall_top3_accuracy": 0.7583333333333333,
+    "false_positive_rate_healthy": 0.5333333333333333
+  },
+  "confusion_matrix": {
+    "labels": [
+      "Inference Request Queue Saturation",
+      "KV Cache Exhaustion \u0026 Request Preemption",
+      "Large Prompt Prefill Delay",
+      "No Incident",
+      "Serving Configuration Regression"
+    ],
+    "matrices": {
+      "config_regression": [
+        [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          13,
+          0,
+          9,
+          8
+        ]
+      ],
+      "healthy": [
+        [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0,
+          14,
+          16
+        ],
+        [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      ],
+      "kv_exhaustion": [
+        [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          23,
+          0,
+          6,
+          0
+        ],
+        [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      ],
+      "prompt_burst": [
+        [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          12,
+          13,
+          5
+        ],
+        [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      ],
+      "queue_spike": [
+        [
+          27,
+          0,
+          0,
+          1,
+          2
+        ],
+        [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      ]
+    }
+  }
+}

@@ -317,8 +317,9 @@ func TestEvaluatorFiresOnHistogramDeltas(t *testing.T) {
 	if diag.LikelyCause != "Inference Request Queue Saturation" {
 		t.Errorf("expected queue saturation, got %q (confidence %s)", diag.LikelyCause, diag.Confidence)
 	}
-	if diag.Confidence != "HIGH" {
-		t.Errorf("expected HIGH confidence, got %q", diag.Confidence)
+	// Post-4C.3 score: queue-spike 0.35 + shared TTFT 0.20 = 0.55 -> MEDIUM band.
+	if diag.Confidence != "MEDIUM" {
+		t.Errorf("expected MEDIUM confidence, got %q", diag.Confidence)
 	}
 }
 
@@ -385,7 +386,7 @@ func TestGateBorderlineUndetermined(t *testing.T) {
 
 // TestGateNearTieUndetermined: clear evidence but a best-vs-second gap below
 // the abstention margin -> INCIDENT_UNDETERMINED with the margin wording.
-// TTFT P95 rise alone raises prefill and config to the same score (0.30),
+// A TTFT P95 rise alone raises prefill and config to the same score (0.20),
 // leaving a zero gap well under the 0.10 margin.
 func TestGateNearTieUndetermined(t *testing.T) {
 	deltas := map[collector.SignalKey]DeltaCompare{
@@ -394,7 +395,7 @@ func TestGateNearTieUndetermined(t *testing.T) {
 	diag := gateEvaluator().Evaluate(deltas)
 
 	if diag.Status != StatusIncidentUndetermined {
-		t.Fatalf("near-tie (prefill 0.30 vs config 0.30, gap 0 < margin) must be UNDETERMINED, got %q", diag.Status)
+		t.Fatalf("near-tie (prefill 0.20 vs config 0.20, gap 0 < margin) must be UNDETERMINED, got %q", diag.Status)
 	}
 	if diag.LikelyCause != "" {
 		t.Errorf("near-tie must not assert a cause, got %q", diag.LikelyCause)
@@ -542,14 +543,16 @@ func TestGateDeterminesConfigRegression(t *testing.T) {
 	}
 }
 
-// TestGatePrefillSignature: the prefill signature (TTFT up + queue flat)
-// leads to prefill, but its gap vs queue saturation is ~0.10 — exactly the
-// default margin. Bracket the gap so the test is float-safe: at a 0.05 margin
-// prefill is DETERMINED; at a 0.20 margin it abstains.
+// TestGatePrefillSignature: the prefill signature (TTFT up + a genuine avg
+// prompt token rise) leads to prefill with a decisive gap. The avg-prompt
+// rise is the SPECIFIC prefill evidence (0.40); every other hypothesis gets
+// only the shared TTFT (0.20), so the gap is 0.40. Bracket with two margins:
+// at a 0.05 margin prefill is DETERMINED; at a 0.50 margin it abstains.
 func TestGatePrefillSignature(t *testing.T) {
 	deltas := map[collector.SignalKey]DeltaCompare{
 		collector.SignalTTFTP95:    {Key: collector.SignalTTFTP95, PctChangeP95: 100, IncidentP95: 2.0, BaselineP95: 1.0, Unit: "seconds"},
 		collector.SignalQueueDepth: {Key: collector.SignalQueueDepth, PctChangeMean: 5, IncidentMean: 5, BaselineMean: 4.76, Unit: "requests"},
+		collector.SignalAvgPrompt:  {Key: collector.SignalAvgPrompt, PctChangeMean: 80, IncidentMean: 180, BaselineMean: 100, Unit: "tokens"},
 	}
 
 	d5 := (&HypothesisEvaluator{AnomalyThreshold: 50, ZScoreThreshold: 2.0, AbstentionMargin: f64(0.05)}).Evaluate(deltas)
@@ -560,9 +563,9 @@ func TestGatePrefillSignature(t *testing.T) {
 		t.Errorf("expected prefill to lead, got %q", d5.LikelyCause)
 	}
 
-	d20 := (&HypothesisEvaluator{AnomalyThreshold: 50, ZScoreThreshold: 2.0, AbstentionMargin: f64(0.20)}).Evaluate(deltas)
-	if d20.Status != StatusIncidentUndetermined {
-		t.Fatalf("prefill-vs-queue gap ~0.10 is below the 0.20 margin; want UNDETERMINED, got %q", d20.Status)
+	d50 := (&HypothesisEvaluator{AnomalyThreshold: 50, ZScoreThreshold: 2.0, AbstentionMargin: f64(0.50)}).Evaluate(deltas)
+	if d50.Status != StatusIncidentUndetermined {
+		t.Fatalf("prefill-vs-runner-up gap 0.40 is below the 0.50 margin; want UNDETERMINED, got %q", d50.Status)
 	}
 }
 
@@ -1031,6 +1034,219 @@ func TestInvestigatePairedFallback(t *testing.T) {
 	if ws[0].HistogramSource || ws[1].HistogramSource {
 		t.Errorf("HistogramSource should be false for both due to paired fallback, got %v/%v",
 			ws[0].HistogramSource, ws[1].HistogramSource)
+	}
+}
+
+// TestInvestigateSimulatedWorkloadSignalsEndToEnd: the two workload signals
+// (simulated:avg_prompt_tokens, simulated:request_arrival_rate_rps) must flow
+// through the REAL collector-to-evaluator path — catalogue lookup, PromQL
+// query, gauge aggregation, delta construction — without any manual delta
+// injection. The fixture serves:
+//
+//   - TTFT P95 gauges (baseline mean 1.0 / incident mean 2.0, +100%) to
+//     clear the detection gate;
+//   - avg_prompt_tokens 100 -> 180 (+80%) — the only hypothesis-specific
+//     evidence present;
+//   - request_arrival_rate_rps flat (5 in both windows, 0%) — observed
+//     neutral; must produce no evidence for or against any hypothesis.
+//
+// Expected outcome: prefill = 0.20 (shared TTFT) + 0.40 (specific avgPrompt)
+// = 0.60; queue/config/KV each 0.20 (shared TTFT only). Gap 0.40 >= 0.10
+// -> INCIDENT_DETERMINED "Large Prompt Prefill Delay".
+func TestInvestigateSimulatedWorkloadSignalsEndToEnd(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("query")
+		startF, _ := strconv.ParseFloat(r.URL.Query().Get("start"), 64)
+		winStart := int64(startF)
+		incident := winStart >= 200
+
+		// Gauge series: samples land on the same window-relative offset in
+		// baseline and incident windows, so window statistics are comparable.
+		// (processGaugeSeries only reads float64 timestamps and string values.)
+		gauge := func(vals ...float64) []Series {
+			pairs := make([][2]interface{}, 0, len(vals))
+			for i, v := range vals {
+				pairs = append(pairs, [2]interface{}{float64(winStart) + float64(i)*50, fmt.Sprintf("%g", v)})
+			}
+			return []Series{{Metric: map[string]string{}, Values: pairs}}
+		}
+
+		var series []Series
+		switch q {
+		case "vllm:time_to_first_token_seconds_p95":
+			if incident {
+				series = gauge(2.0)
+			} else {
+				series = gauge(1.0)
+			}
+		case "simulated:avg_prompt_tokens":
+			if incident {
+				series = gauge(180)
+			} else {
+				series = gauge(100)
+			}
+		case "simulated:request_arrival_rate_rps":
+			series = gauge(5) // flat in both windows
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"status": "success",
+			"data": map[string]interface{}{
+				"resultType": "matrix",
+				"result":     series,
+			},
+		})
+	}))
+	defer srv.Close()
+
+	inv := NewInvestigator(collector.NewPromClient(srv.URL), GateConfig{AnomalyThreshold: 50.0})
+	res, err := inv.Investigate(context.Background(), Request{
+		ServiceName: "vllm",
+		StartTime:   time.Unix(200, 0).UTC(),
+		EndTime:     time.Unix(300, 0).UTC(),
+	})
+	if err != nil {
+		t.Fatalf("Investigate: %v", err)
+	}
+
+	var avgDelta, arrivalDelta *DeltaCompare
+	for i := range res.Deltas {
+		switch res.Deltas[i].Key {
+		case collector.SignalAvgPrompt:
+			avgDelta = &res.Deltas[i]
+		case collector.SignalArrivalRate:
+			arrivalDelta = &res.Deltas[i]
+		}
+	}
+	if avgDelta == nil {
+		t.Fatalf("avg_prompt_tokens did not reach the evaluator via the collection path; deltas: %+v", res.Deltas)
+	}
+	if arrivalDelta == nil {
+		t.Fatalf("request_arrival_rate_rps did not reach the evaluator via the collection path; deltas: %+v", res.Deltas)
+	}
+	// Units must come from the signal catalogue, not be invented.
+	if avgDelta.Unit != "tokens" {
+		t.Errorf("avg_prompt_tokens unit: want \"tokens\", got %q", avgDelta.Unit)
+	}
+	if arrivalDelta.Unit != "requests/second" {
+		t.Errorf("arrival rate unit: want \"requests/second\", got %q", arrivalDelta.Unit)
+	}
+	if avgDelta.BaselineMean != 100 || avgDelta.IncidentMean != 180 {
+		t.Errorf("avg_prompt_tokens means: want 100/180, got %v/%v", avgDelta.BaselineMean, avgDelta.IncidentMean)
+	}
+	if avgDelta.PctChangeMean != 80 {
+		t.Errorf("avg_prompt_tokens %% change: want +80, got %v", avgDelta.PctChangeMean)
+	}
+	if arrivalDelta.PctChangeMean != 0 {
+		t.Errorf("arrival rate %% change: want 0 (flat), got %v", arrivalDelta.PctChangeMean)
+	}
+
+	// The gate now sees the new signals: avgPrompt +80% > 50% is clear.
+	gateClear := false
+	for _, s := range res.Diagnosis.DetectionSignals {
+		if strings.Contains(s, "clear") && strings.Contains(s, "Average Prompt Tokens") {
+			gateClear = true
+		}
+	}
+	if !gateClear {
+		t.Errorf("gate notes should include a clear avg-prompt signal, got %v", res.Diagnosis.DetectionSignals)
+	}
+	if res.Diagnosis.Status != StatusIncidentDetermined {
+		t.Fatalf("status: want INCIDENT_DETERMINED, got %q (reason: %s)", res.Diagnosis.Status, res.Diagnosis.InsufficientEvidenceReason)
+	}
+	if res.Diagnosis.LikelyCause != "Large Prompt Prefill Delay" {
+		t.Fatalf("likely cause: want Large Prompt Prefill Delay, got %q", res.Diagnosis.LikelyCause)
+	}
+	// 0.20 + 0.40 is not exactly representable in IEEE-754, so compare with a
+	// small tolerance rather than strict equality.
+	if math.Abs(res.Diagnosis.ConfidenceScore-0.60) > 1e-9 {
+		t.Errorf("confidence score: want 0.60 (0.20 shared TTFT + 0.40 specific avgPrompt), got %v", res.Diagnosis.ConfidenceScore)
+	}
+
+	// The specific evidence must be present and classified; the shared TTFT
+	// finding must remain shared.
+	var specific, shared bool
+	for _, f := range res.Diagnosis.Findings {
+		if f.MetricName == "avg_prompt_tokens" && f.Relevance == Supports && f.Category == CategorySpecific {
+			specific = true
+		}
+		if f.MetricName == "vllm:time_to_first_token_seconds" && f.Relevance == Supports && f.Category == CategoryShared {
+			shared = true
+		}
+	}
+	if !specific {
+		t.Errorf("expected a SPECIFIC Supports finding on avg_prompt_tokens, got %+v", res.Diagnosis.Findings)
+	}
+	if !shared {
+		t.Errorf("expected the SHARED TTFT finding to remain, got %+v", res.Diagnosis.Findings)
+	}
+	// A flat arrival rate must not surface as any kind of evidence.
+	for _, f := range res.Diagnosis.Findings {
+		if f.MetricName == "request_arrival_rate_rps" {
+			t.Errorf("flat arrival rate must produce no finding, got %+v", f)
+		}
+	}
+}
+
+// TestInvestigateAbsentSimulatedSignalsNoFabrication: when the two simulated
+// workload queries return empty matrices (metric unavailable), no deltas for
+// those keys may be fabricated — absent telemetry stays absent, and the
+// investigation proceeds on the telemetry that exists (TTFT only). With just
+// the shared TTFT rise, all four hypotheses land on the same 0.20 shared
+// score, the gap is 0 < 0.10, and the verdict must be UNDETERMINED — a
+// shared-only rise cannot name a root cause.
+func TestInvestigateAbsentSimulatedSignalsNoFabrication(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("query")
+		startF, _ := strconv.ParseFloat(r.URL.Query().Get("start"), 64)
+		winStart := int64(startF)
+		incident := winStart >= 200
+
+		var series []Series
+		switch q {
+		case "vllm:time_to_first_token_seconds_p95":
+			if incident {
+				series = []Series{{Metric: map[string]string{}, Values: [][2]interface{}{{float64(winStart), "2.0"}}}}
+			} else {
+				series = []Series{{Metric: map[string]string{}, Values: [][2]interface{}{{float64(winStart), "1.0"}}}}
+			}
+			// simulated:avg_prompt_tokens and
+			// simulated:request_arrival_rate_rps intentionally return empty:
+			// the signals stay absent, not zero-filled.
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"status": "success",
+			"data": map[string]interface{}{
+				"resultType": "matrix",
+				"result":     series,
+			},
+		})
+	}))
+	defer srv.Close()
+
+	inv := NewInvestigator(collector.NewPromClient(srv.URL), GateConfig{AnomalyThreshold: 50.0})
+	res, err := inv.Investigate(context.Background(), Request{
+		ServiceName: "vllm",
+		StartTime:   time.Unix(200, 0).UTC(),
+		EndTime:     time.Unix(300, 0).UTC(),
+	})
+	if err != nil {
+		t.Fatalf("Investigate: %v", err)
+	}
+	for _, d := range res.Deltas {
+		if d.Key == collector.SignalAvgPrompt {
+			t.Errorf("avg_prompt_tokens delta fabricated for an absent query: %+v", d)
+		}
+		if d.Key == collector.SignalArrivalRate {
+			t.Errorf("arrival-rate delta fabricated for an absent query: %+v", d)
+		}
+	}
+	if len(res.Deltas) != 1 {
+		t.Fatalf("expected exactly 1 delta (TTFT), got %d: %+v", len(res.Deltas), res.Deltas)
+	}
+	if res.Diagnosis.Status != StatusIncidentUndetermined {
+		t.Errorf("with shared-only evidence and the 0.10 abstention margin, want INCIDENT_UNDETERMINED, got %q", res.Diagnosis.Status)
 	}
 }
 

@@ -1,0 +1,42 @@
+run: A
+seed: 42
+command: go run ./cmd/eval -trials=30 -healthy=30 -seed=42 -scenarios=core -out=eval_4d_a_core
+started_utc: 2026-12-20T16:59:44Z
+finished_utc: 2026-12-20T16:59:44Z
+duration_s: 543
+exit_code: 0
+git_head: 9b6afe61a6d826d607eb979de067b54a5cbd598f
+log_file: eval_4d_a_core.execution.log
+--- artifacts_present ---
+evaluation_summary.json
+report.md
+resource_benchmarks.csv
+trials.csv
+run: B
+seed: 123
+command: go run ./cmd/eval -trials=30 -healthy=30 -seed=123 -scenarios=core -out=eval_4d_b_core
+started_utc: 2026-12-20T17:08:44Z
+finished_utc: 2026-12-20T17:08:44Z
+duration_s: 539
+exit_code: 0
+git_head: 9b6afe61a6d826d607eb979de067b54a5cbd598f
+log_file: eval_4d_b_core.execution.log
+--- artifacts_present ---
+evaluation_summary.json
+report.md
+resource_benchmarks.csv
+trials.csv
+run: C
+seed: 123
+command: go run ./cmd/eval -trials=30 -healthy=30 -seed=123 -scenarios=core -out=eval_4d_c_core_repeat
+started_utc: 2026-12-20T17:17:44Z
+finished_utc: 2026-12-20T17:17:44Z
+duration_s: 539
+exit_code: 0
+git_head: 9b6afe61a6d826d607eb979de067b54a5cbd598f
+log_file: eval_4d_c_core_repeat.execution.log
+--- artifacts_present ---
+evaluation_summary.json
+report.md
+resource_benchmarks.csv
+trials.csv

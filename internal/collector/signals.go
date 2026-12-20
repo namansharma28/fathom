@@ -20,6 +20,8 @@ const (
 	SignalGPUUtil       SignalKey = "gpu_util_percent"
 	SignalGPUMemUsed    SignalKey = "gpu_mem_used_mb"
 	SignalGPUTemp       SignalKey = "gpu_temp_celsius"
+	SignalAvgPrompt     SignalKey = "avg_prompt_tokens"
+	SignalArrivalRate   SignalKey = "request_arrival_rate_rps"
 )
 
 // Signal describes a single telemetry signal: its PromQL query and units.
@@ -123,6 +125,29 @@ var signals = map[SignalKey]Signal{
 		PromQL:   `simulated:gpu_temperature_celsius`,
 		Unit:     "°C",
 		Friendly: "GPU Temperature (simulated)",
+	},
+	// SignalAvgPrompt: simulator-specific metric (simulated: prefix; the
+	// simulator HELP text itself marks it "no vLLM V1 equivalent"). Real
+	// vLLM deployments can source an equivalent from the
+	// vllm:request_prompt_tokens histogram (mean via sum/count), but no
+	// such integration exists yet — treat as unavailable outside the
+	// simulator.
+	SignalAvgPrompt: {
+		Key:      SignalAvgPrompt,
+		PromQL:   `simulated:avg_prompt_tokens`,
+		Unit:     "tokens",
+		Friendly: "Average Prompt Tokens (simulated)",
+	},
+	// SignalArrivalRate: simulator-specific metric (simulated: prefix; the
+	// simulator HELP text itself notes "vLLM does not expose arrival
+	// telemetry"). A real vLLM deployment has no native equivalent; a
+	// gateway/load-balancer integration would be required — treat as
+	// unavailable outside the simulator.
+	SignalArrivalRate: {
+		Key:      SignalArrivalRate,
+		PromQL:   `simulated:request_arrival_rate_rps`,
+		Unit:     "requests/second",
+		Friendly: "Request Arrival Rate (simulated)",
 	},
 }
 

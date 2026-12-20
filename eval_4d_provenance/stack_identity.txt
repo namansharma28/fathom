@@ -1,0 +1,8 @@
+recorded_at: 2026-12-20T16:50:40Z
+git_head: 9b6afe61a6d826d607eb979de067b54a5cbd598f
+git_status_uncommitted:  M internal/collector/collect_test.go; M internal/collector/signals.go; M internal/engine/evaluator.go; M internal/engine/investigation.go; M internal/engine/stats_test.go;?? PHASE_4D_FROZEN_CONFIG.md;?? assets/;?? docs/INVESTOR_PITCH.md;?? docs/PATENT_STRATEGY.md;?? internal/engine/evaluator_test.go;?? prepare_4d_env.sh;?? requirements.txt;?? run_4d_a.sh;?? run_4d_all.sh;?? run_4d_b.sh;?? run_4d_c.sh;?? simulator/requirements-dev.txt;
+simulator_version_endpoint: {"version":"0.1.0","simulated":true}
+simulator_health: {"status":"healthy","service":"fathom-inference-simulator","simulated":true,"engine_version":"v0.4.2"}
+backend_container_status: Up 11 minutes
+simulator_image_build: 2026-12-20T18:39:48.46540374+05:30
+backend_image_build: 2026-12-20T22:08:47.010513892+05:30

@@ -254,3 +254,39 @@ func TestCollectWindowGaugeEndToEnd(t *testing.T) {
 		t.Fatalf("expected averaged gauge observations [6 8], got %+v", ss.Observations)
 	}
 }
+
+// TestSignalCatalogueWorkloadSignals: the two workload-characteristic signals
+// must be registered with their exact simulator PromQL names, their
+// documented units, and the correct aggregation flags (plain gauges: no
+// counter handling, not pre-aggregated, no histogram base).
+func TestSignalCatalogueWorkloadSignals(t *testing.T) {
+	cases := []struct {
+		key  SignalKey
+		prom string
+		unit string
+	}{
+		{SignalAvgPrompt, `simulated:avg_prompt_tokens`, "tokens"},
+		{SignalArrivalRate, `simulated:request_arrival_rate_rps`, "requests/second"},
+	}
+	for _, c := range cases {
+		sig, ok := GetSignal(c.key)
+		if !ok {
+			t.Fatalf("catalogue missing %v", c.key)
+		}
+		if sig.PromQL != c.prom {
+			t.Errorf("%v PromQL: want %q, got %q", c.key, c.prom, sig.PromQL)
+		}
+		if sig.Unit != c.unit {
+			t.Errorf("%v unit: want %q, got %q", c.key, c.unit, sig.Unit)
+		}
+		if sig.Counter {
+			t.Errorf("%v must not be marked Counter", c.key)
+		}
+		if sig.PreAggregated {
+			t.Errorf("%v must not be marked PreAggregated", c.key)
+		}
+		if sig.HistogramBase != "" {
+			t.Errorf("%v must not declare a HistogramBase, got %q", c.key, sig.HistogramBase)
+		}
+	}
+}

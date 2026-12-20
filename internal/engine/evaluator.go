@@ -21,15 +21,25 @@ const (
 	Neutral  Relevance = "NEUTRAL"
 )
 
+// EvidenceCategory describes the specificity of a finding (Phase 4C.3).
+type EvidenceCategory string
+
+const (
+	CategorySpecific EvidenceCategory = "SPECIFIC" // Unique to this cause
+	CategoryShared   EvidenceCategory = "SHARED"   // Common across multiple causes
+	CategoryRefuting EvidenceCategory = "REFUTING" // Directly contradicts this cause
+)
+
 // Finding is a single evidence-backed observation.
 type Finding struct {
-	MetricName   string    `json:"metric_name"`
-	FriendlyName string    `json:"friendly_name"`
-	Observation  string    `json:"observation"`
-	Baseline     float64   `json:"baseline_value"`
-	Incident     float64   `json:"incident_value"`
-	Unit         string    `json:"unit"`
-	Relevance    Relevance `json:"relevance_type"`
+	MetricName   string           `json:"metric_name"`
+	FriendlyName string           `json:"friendly_name"`
+	Observation  string           `json:"observation"`
+	Baseline     float64          `json:"baseline_value"`
+	Incident     float64          `json:"incident_value"`
+	Unit         string           `json:"unit"`
+	Relevance    Relevance        `json:"relevance_type"`
+	Category     EvidenceCategory `json:"evidence_category"`
 }
 
 // Hypothesis is a candidate diagnosis evaluated against signal deltas.
@@ -140,6 +150,7 @@ const (
 	familyKVMemory   signalFamily = "kv-cache/memory"
 	familyThroughput signalFamily = "throughput"
 	familyHardware   signalFamily = "gpu/hardware"
+	familyWorkload   signalFamily = "workload characteristics"
 )
 
 // signalFamilyOrder is the fixed order in which the gate reports correlation
@@ -150,9 +161,15 @@ var signalFamilyOrder = []signalFamily{
 	familyKVMemory,
 	familyThroughput,
 	familyHardware,
+	familyWorkload,
 }
 
 // signalFamilyOf maps each collected signal to its correlation family.
+//
+// The two workload-characteristic signals (average prompt length, request
+// arrival rate) describe the *incoming workload*, not engine admission state:
+// they sit in their own family so they are not read as corroborating GPU or
+// admission telemetry.
 func signalFamilyOf(key collector.SignalKey) signalFamily {
 	switch key {
 	case collector.SignalTTFTP95, collector.SignalTPOTP95:
@@ -163,6 +180,12 @@ func signalFamilyOf(key collector.SignalKey) signalFamily {
 		return familyKVMemory
 	case collector.SignalCompletedReqs:
 		return familyThroughput
+	case collector.SignalGPUUtil, collector.SignalGPUMemUsed, collector.SignalGPUTemp:
+		return familyHardware
+	case collector.SignalAvgPrompt:
+		return familyWorkload
+	case collector.SignalArrivalRate:
+		return familyAdmission
 	default:
 		return familyHardware
 	}
@@ -182,6 +205,8 @@ var gateSignalOrder = []collector.SignalKey{
 	collector.SignalGPUUtil,
 	collector.SignalGPUMemUsed,
 	collector.SignalGPUTemp,
+	collector.SignalAvgPrompt,
+	collector.SignalArrivalRate,
 }
 
 // gate thresholds / bands. The borderline bands are *derived* from the
@@ -517,7 +542,6 @@ func (e *HypothesisEvaluator) evalQueueSaturation(deltas map[collector.SignalKey
 
 	queueDelta, queueOK := deltas[collector.SignalQueueDepth]
 	ttftDelta, ttftOK := deltas[collector.SignalTTFTP95]
-	tpotDelta, tpotOK := deltas[collector.SignalTPOTP95]
 	runningDelta, runningOK := deltas[collector.SignalRunningReqs]
 
 	if !queueOK || !ttftOK {
@@ -537,12 +561,14 @@ func (e *HypothesisEvaluator) evalQueueSaturation(deltas map[collector.SignalKey
 			Incident:     queueDelta.IncidentMean,
 			Unit:         queueDelta.Unit,
 			Relevance:    Supports,
+			Category:     CategorySpecific,
 		})
 	}
 
-	// TTFT degraded?
+	// TTFT degraded? (Shared symptom — the same 0.20 weight every hypothesis
+	// gives a TTFT rise, so shared evidence never drives the abstention gap.)
 	if ttftDelta.PctChangeP95 > e.AnomalyThreshold || (ttftDelta.ZScore != nil && *ttftDelta.ZScore > 2.0) {
-		score += 0.35
+		score += 0.20
 		h.Findings = append(h.Findings, Finding{
 			MetricName:   "vllm:time_to_first_token_seconds",
 			FriendlyName: ttftDelta.Friendly,
@@ -551,20 +577,7 @@ func (e *HypothesisEvaluator) evalQueueSaturation(deltas map[collector.SignalKey
 			Incident:     ttftDelta.IncidentP95,
 			Unit:         ttftDelta.Unit,
 			Relevance:    Supports,
-		})
-	}
-
-	// Decode speed unaffected? (distinguishes queueing from compute degradation)
-	if tpotOK && absF(tpotDelta.PctChangeMean) < e.AnomalyThreshold {
-		score += 0.20
-		h.Findings = append(h.Findings, Finding{
-			MetricName:   "vllm:request_time_per_output_token_seconds",
-			FriendlyName: tpotDelta.Friendly,
-			Observation:  fmt.Sprintf("P95 TPOT changed only %+.1f%% — decode engine healthy once requests are admitted; delay is upstream queueing.", tpotDelta.PctChangeMean),
-			Baseline:     tpotDelta.BaselineP95,
-			Incident:     tpotDelta.IncidentP95,
-			Unit:         tpotDelta.Unit,
-			Relevance:    Supports,
+			Category:     CategoryShared,
 		})
 	}
 
@@ -572,6 +585,8 @@ func (e *HypothesisEvaluator) evalQueueSaturation(deltas map[collector.SignalKey
 	// grows the queue and degrades TTFT — but with reduced admission
 	// concurrency, running requests fall *below* baseline while demand-side
 	// saturation keeps running at or above baseline. Penalize accordingly.
+	// This is observed counter-evidence (a measured drop in running requests),
+	// not an inference from a competing symptom's absence.
 	if runningOK && runningDelta.IncidentMean < runningDelta.BaselineMean*0.8 {
 		score -= 0.40
 		h.Findings = append(h.Findings, Finding{
@@ -583,6 +598,7 @@ func (e *HypothesisEvaluator) evalQueueSaturation(deltas map[collector.SignalKey
 			Incident:  runningDelta.IncidentMean,
 			Unit:      runningDelta.Unit,
 			Relevance: Refutes,
+			Category:  CategoryRefuting,
 		})
 	}
 
@@ -598,6 +614,7 @@ func (e *HypothesisEvaluator) evalKVCacheExhaustion(deltas map[collector.SignalK
 
 	cacheDelta, cacheOK := deltas[collector.SignalKVCacheUsage]
 	tpotDelta, tpotOK := deltas[collector.SignalTPOTP95]
+	ttftDelta, ttftOK := deltas[collector.SignalTTFTP95]
 
 	score := 0.0
 
@@ -614,7 +631,7 @@ func (e *HypothesisEvaluator) evalKVCacheExhaustion(deltas map[collector.SignalK
 		cacheDelta.IncidentP95 > 0.95 ||
 		(cacheDelta.SaturationDwell != nil && *cacheDelta.SaturationDwell >= 0.50))
 	if cacheSaturated {
-		score += 0.30
+		score += 0.35
 		obs := fmt.Sprintf("KV cache pressure: mean %.1f%%, P95 %.1f%% during incident (baseline mean %.1f%%) — cache reaching capacity.", cacheDelta.IncidentMean*100, cacheDelta.IncidentP95*100, cacheDelta.BaselineMean*100)
 		if cacheDelta.SaturationDwell != nil {
 			obs = fmt.Sprintf("KV cache at/above 90%% capacity for %.0f%% of the incident window (mean %.1f%%, P95 %.1f%%; baseline mean %.1f%%) — cache pinned at capacity with preemption-cycle oscillation.", *cacheDelta.SaturationDwell*100, cacheDelta.IncidentMean*100, cacheDelta.IncidentP95*100, cacheDelta.BaselineMean*100)
@@ -627,6 +644,7 @@ func (e *HypothesisEvaluator) evalKVCacheExhaustion(deltas map[collector.SignalK
 			Incident:     cacheDelta.IncidentMean,
 			Unit:         cacheDelta.Unit,
 			Relevance:    Supports,
+			Category:     CategorySpecific,
 		})
 	}
 
@@ -637,7 +655,7 @@ func (e *HypothesisEvaluator) evalKVCacheExhaustion(deltas map[collector.SignalK
 	// way — the finding is simply omitted.
 	if preemptDelta, ok := deltas[collector.SignalPreemptions]; ok {
 		if preemptDelta.IncidentMean > 0 && preemptDelta.IncidentMean >= preemptDelta.BaselineMean*3 {
-			score += 0.15
+			score += 0.35
 			h.Findings = append(h.Findings, Finding{
 				MetricName:   "vllm:num_preemptions_total",
 				FriendlyName: preemptDelta.Friendly,
@@ -647,12 +665,28 @@ func (e *HypothesisEvaluator) evalKVCacheExhaustion(deltas map[collector.SignalK
 				Incident:  preemptDelta.IncidentMean,
 				Unit:      preemptDelta.Unit,
 				Relevance: Supports,
+				Category:  CategorySpecific,
 			})
 		}
 	}
 
+	// TTFT rise (Shared symptom)
+	if ttftOK && (ttftDelta.PctChangeP95 > e.AnomalyThreshold || (ttftDelta.ZScore != nil && *ttftDelta.ZScore > 2.0)) {
+		score += 0.20
+		h.Findings = append(h.Findings, Finding{
+			MetricName:   "vllm:time_to_first_token_seconds",
+			FriendlyName: ttftDelta.Friendly,
+			Observation:  fmt.Sprintf("P95 TTFT rose %+.1f%% — preempted requests must wait for cache blocks to free, delaying prefill.", ttftDelta.PctChangeP95),
+			Baseline:     ttftDelta.BaselineP95,
+			Incident:     ttftDelta.IncidentP95,
+			Unit:         ttftDelta.Unit,
+			Relevance:    Supports,
+			Category:     CategoryShared,
+		})
+	}
+
 	if tpotOK && tpotDelta.PctChangeP95 > e.AnomalyThreshold {
-		score += 0.30
+		score += 0.20
 		h.Findings = append(h.Findings, Finding{
 			MetricName:   "vllm:request_time_per_output_token_seconds",
 			FriendlyName: tpotDelta.Friendly,
@@ -661,19 +695,22 @@ func (e *HypothesisEvaluator) evalKVCacheExhaustion(deltas map[collector.SignalK
 			Incident:     tpotDelta.IncidentP95,
 			Unit:         tpotDelta.Unit,
 			Relevance:    Supports,
+			Category:     CategoryShared,
 		})
 	}
 
-	// Refuting evidence: GPU temperature normal? (rules out thermal throttling)
-	if tempDelta, ok := deltas[collector.SignalGPUTemp]; ok && tempDelta.PctChangeMean < 10 {
+	// Refuting evidence: GPU temperature rising? (points to thermal throttling)
+	if tempDelta, ok := deltas[collector.SignalGPUTemp]; ok && tempDelta.PctChangeMean > 10 {
+		score -= 0.20
 		h.Findings = append(h.Findings, Finding{
 			MetricName:   "simulated:gpu_temperature_celsius",
 			FriendlyName: tempDelta.Friendly,
-			Observation:  fmt.Sprintf("GPU temperature changed only %+.1f%% — thermal throttling unlikely.", tempDelta.PctChangeMean),
+			Observation:  fmt.Sprintf("GPU temperature rose %+.1f%% — thermal throttling or hardware issues more likely than pure KV exhaustion.", tempDelta.PctChangeMean),
 			Baseline:     tempDelta.BaselineMean,
 			Incident:     tempDelta.IncidentMean,
 			Unit:         tempDelta.Unit,
 			Relevance:    Refutes,
+			Category:     CategoryRefuting,
 		})
 	}
 
@@ -688,7 +725,7 @@ func (e *HypothesisEvaluator) evalPromptPrefillDelay(deltas map[collector.Signal
 	h := Hypothesis{Name: "Large Prompt Prefill Delay", Description: "TTFT rises because incoming prompts are much larger, extending prefill compute, not because of queueing."}
 
 	ttftDelta, ttftOK := deltas[collector.SignalTTFTP95]
-	queueDelta, queueOK := deltas[collector.SignalQueueDepth]
+	avgPromptDelta, avgPromptOK := deltas[collector.SignalAvgPrompt]
 
 	if !ttftOK {
 		return h
@@ -697,7 +734,7 @@ func (e *HypothesisEvaluator) evalPromptPrefillDelay(deltas map[collector.Signal
 	score := 0.0
 
 	if ttftDelta.PctChangeP95 > e.AnomalyThreshold {
-		score += 0.30
+		score += 0.20
 		h.Findings = append(h.Findings, Finding{
 			MetricName:   "vllm:time_to_first_token_seconds",
 			FriendlyName: ttftDelta.Friendly,
@@ -706,21 +743,26 @@ func (e *HypothesisEvaluator) evalPromptPrefillDelay(deltas map[collector.Signal
 			Incident:     ttftDelta.IncidentP95,
 			Unit:         ttftDelta.Unit,
 			Relevance:    Supports,
+			Category:     CategoryShared,
 		})
 	}
 
-	// Supporting: if queue depth is flat, prefill extension (not queueing) is the likelier cause.
-	if queueOK && absF(queueDelta.PctChangeMean) < e.AnomalyThreshold {
+	// Specific: avg prompt tokens increased significantly — direct observed
+	// evidence for prefill delay. A flat queue depth is NOT evidence for this
+	// hypothesis; absence of a competing symptom is never a positive score.
+	// The only positive prefill evidence is prompt size itself.
+	if avgPromptOK && avgPromptDelta.PctChangeMean > e.AnomalyThreshold {
+		score += 0.40
 		h.Findings = append(h.Findings, Finding{
-			MetricName:   "vllm:num_requests_waiting",
-			FriendlyName: queueDelta.Friendly,
-			Observation:  fmt.Sprintf("Queue depth changed only %+.1f%% — prefill extension rather than queueing likely.", queueDelta.PctChangeMean),
-			Baseline:     queueDelta.BaselineMean,
-			Incident:     queueDelta.IncidentMean,
-			Unit:         queueDelta.Unit,
+			MetricName:   "avg_prompt_tokens",
+			FriendlyName: avgPromptDelta.Friendly,
+			Observation:  fmt.Sprintf("Average prompt tokens increased %+.1f%% — consistent with longer prefill compute.", avgPromptDelta.PctChangeMean),
+			Baseline:     avgPromptDelta.BaselineMean,
+			Incident:     avgPromptDelta.IncidentMean,
+			Unit:         avgPromptDelta.Unit,
 			Relevance:    Supports,
+			Category:     CategorySpecific,
 		})
-		score += 0.15
 	}
 
 	h.Confidence = minF(score, 0.90)
@@ -743,7 +785,7 @@ func (e *HypothesisEvaluator) evalConfigRegression(deltas map[collector.SignalKe
 	score := 0.0
 
 	if ttftDelta.PctChangeP95 > e.AnomalyThreshold {
-		score += 0.30
+		score += 0.20
 		h.Findings = append(h.Findings, Finding{
 			MetricName:   "vllm:time_to_first_token_seconds",
 			FriendlyName: ttftDelta.Friendly,
@@ -752,31 +794,16 @@ func (e *HypothesisEvaluator) evalConfigRegression(deltas map[collector.SignalKe
 			Incident:     ttftDelta.IncidentP95,
 			Unit:         ttftDelta.Unit,
 			Relevance:    Supports,
+			Category:     CategoryShared,
 		})
 	}
 
-	// Refute a traffic surge using completed-request throughput: if the
-	// completed-request rate is roughly flat while latency rose, external
-	// demand likely did not change. (Completion rate is NOT arrival rate —
-	// this only weakens the surge hypothesis; it is never reported as one.)
-	if compDelta, ok := deltas[collector.SignalCompletedReqs]; ok {
-		// Per-step delta series: stable traffic keeps step deltas similar.
-		if absF(compDelta.PctChangeMean) < 20 {
-			score += 0.20
-			h.Findings = append(h.Findings, Finding{
-				MetricName:   "vllm:request_success_total",
-				FriendlyName: compDelta.Friendly,
-				Observation:  fmt.Sprintf("Completed-request rate changed only %+.1f%% — external traffic surge unlikely.", compDelta.PctChangeMean),
-				Baseline:     compDelta.BaselineMean,
-				Incident:     compDelta.IncidentMean,
-				Unit:         compDelta.Unit,
-				Relevance:    Supports,
-			})
-		}
-	}
-
+	// Observed supporting evidence: running requests fell below baseline —
+	// effective concurrency limit reduced (config change likely). A flat
+	// arrival or completion rate is NOT positive evidence for this
+	// hypothesis; the absence of a traffic surge is never scored.
 	if runningOK && runningDelta.IncidentMean < runningDelta.BaselineMean*0.8 {
-		score += 0.20
+		score += 0.25
 		h.Findings = append(h.Findings, Finding{
 			MetricName:   "vllm:num_requests_running",
 			FriendlyName: runningDelta.Friendly,
@@ -785,6 +812,7 @@ func (e *HypothesisEvaluator) evalConfigRegression(deltas map[collector.SignalKe
 			Incident:     runningDelta.IncidentMean,
 			Unit:         runningDelta.Unit,
 			Relevance:    Supports,
+			Category:     CategorySpecific,
 		})
 	}
 
