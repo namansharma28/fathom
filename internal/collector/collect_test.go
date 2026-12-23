@@ -290,3 +290,179 @@ func TestSignalCatalogueWorkloadSignals(t *testing.T) {
 		}
 	}
 }
+
+// ---------------------------------------------------------------------
+// Duplicate timestamp handling tests (Phase 4D.3 fix)
+// ---------------------------------------------------------------------
+
+// TestCounterSeriesDuplicateTimestampIgnored: when a counter series has
+// duplicate timestamps, the second occurrence is ignored to prevent
+// double-counting deltas.
+func TestCounterSeriesDuplicateTimestampIgnored(t *testing.T) {
+	// pod-1 has duplicate at t=105
+	series := []Series{
+		{Metric: map[string]string{"instance": "pod-1"}, Values: [][2]interface{}{
+			sample(100, 100), sample(105, 110), sample(105, 120), sample(110, 125),
+		}},
+	}
+
+	got := processCounterSeries(series)
+	if len(got) != 2 {
+		t.Fatalf("expected 2 observations, got %d: %+v", len(got), got)
+	}
+	// t=105: first occurrence uses delta 10 (110-100)
+	// t=110: delta 15 (125-110, using prevVal from last accepted t=105)
+	if got[0].Value != 10 {
+		t.Errorf("t=105: expected delta 10, got %v", got[0].Value)
+	}
+	if got[1].Value != 15 {
+		t.Errorf("t=110: expected delta 15, got %v", got[1].Value)
+	}
+}
+
+// TestCounterSeriesDuplicateTimestampDifferentSeries: each series tracks
+// its own timestamps independently. Duplicates within one series should
+// not affect other series.
+func TestCounterSeriesDuplicateTimestampDifferentSeries(t *testing.T) {
+	// pod-1 has duplicate at t=105, pod-2 does not
+	series := []Series{
+		{Metric: map[string]string{"instance": "pod-1"}, Values: [][2]interface{}{
+			sample(100, 100), sample(105, 110), sample(105, 115), sample(110, 120),
+		}},
+		{Metric: map[string]string{"instance": "pod-2"}, Values: [][2]interface{}{
+			sample(100, 200), sample(105, 210), sample(110, 220),
+		}},
+	}
+
+	got := processCounterSeries(series)
+	if len(got) != 2 {
+		t.Fatalf("expected 2 observations, got %d: %+v", len(got), got)
+	}
+	// t=105: pod1 delta 10 (using first occurrence 110, skips duplicate 115),
+	// pod2 delta 10 -> sum 20
+	// t=110: pod1 delta 10 (from 120), pod2 delta 10 -> sum 20
+	if got[0].Value != 20 {
+		t.Errorf("t=105: expected summed delta 20, got %v", got[0].Value)
+	}
+	if got[1].Value != 20 {
+		t.Errorf("t=110: expected summed delta 20, got %v", got[1].Value)
+	}
+}
+
+// TestGaugeSeriesDuplicateTimestampIgnored: gauge processing ignores
+// duplicate timestamps within a series, using the first valid occurrence.
+func TestGaugeSeriesDuplicateTimestampIgnored(t *testing.T) {
+	// pod-1 has duplicate at t=100 with values 10 and 20
+	series := []Series{
+		{Metric: map[string]string{"instance": "pod-1"}, Values: [][2]interface{}{
+			sample(100, 10), sample(100, 20), sample(105, 15),
+		}},
+	}
+
+	got := processGaugeSeries(series)
+	if len(got) != 2 {
+		t.Fatalf("expected 2 observations, got %d: %+v", len(got), got)
+	}
+	// t=100: only first value (10) counted
+	if got[0].Value != 10 {
+		t.Errorf("t=100: expected value 10 (first occurrence), got %v", got[0].Value)
+	}
+	// t=105: value 15
+	if got[1].Value != 15 {
+		t.Errorf("t=105: expected value 15, got %v", got[1].Value)
+	}
+}
+
+// TestGaugeSeriesDuplicateAcrossSeries: duplicate timestamps across
+// different series should be averaged (distinct series contributions).
+func TestGaugeSeriesDuplicateAcrossSeries(t *testing.T) {
+	// Both pods have t=100, but only first occurrence per series counts
+	series := []Series{
+		{Metric: map[string]string{"instance": "pod-1"}, Values: [][2]interface{}{
+			sample(100, 10), sample(100, 20), sample(105, 30),
+		}},
+		{Metric: map[string]string{"instance": "pod-2"}, Values: [][2]interface{}{
+			sample(100, 40), sample(105, 50),
+		}},
+	}
+
+	got := processGaugeSeries(series)
+	if len(got) != 2 {
+		t.Fatalf("expected 2 observations, got %d: %+v", len(got), got)
+	}
+	// t=100: pod1 uses first value 10, pod2 uses first value 40 -> avg 25
+	if got[0].Value != 25 {
+		t.Errorf("t=100: expected avg 25, got %v", got[0].Value)
+	}
+	// t=105: pod1 value 30, pod2 value 50 -> avg 40
+	if got[1].Value != 40 {
+		t.Errorf("t=105: expected avg 40, got %v", got[1].Value)
+	}
+}
+
+// TestGaugeSeriesDuplicateInMultipleSeriesPerTimestamp: each series tracks
+// its own timestamps, so duplicates in one series don't affect others.
+func TestGaugeSeriesDuplicateInMultipleSeriesPerTimestamp(t *testing.T) {
+	// pod-1 has t=100 twice (values 10, 15), pod-2 has t=100 once (value 30)
+	series := []Series{
+		{Metric: map[string]string{"instance": "pod-1"}, Values: [][2]interface{}{
+			sample(100, 10), sample(100, 15), sample(105, 20),
+		}},
+		{Metric: map[string]string{"instance": "pod-2"}, Values: [][2]interface{}{
+			sample(100, 30), sample(105, 35),
+		}},
+	}
+
+	got := processGaugeSeries(series)
+	if len(got) != 2 {
+		t.Fatalf("expected 2 observations, got %d: %+v", len(got), got)
+	}
+	// t=100: pod1 uses first 10, pod2 uses 30 -> avg 20
+	if got[0].Value != 20 {
+		t.Errorf("t=100: expected avg 20, got %v", got[0].Value)
+	}
+}
+
+// TestCounterFirstValidSampleEstablishesBaselineTimestamp: the first valid
+// sample establishes the baseline timestamp; subsequent samples with same
+// timestamp are ignored.
+func TestCounterFirstValidSampleEstablishesBaselineTimestamp(t *testing.T) {
+	// First valid sample at t=100 has value 100, next valid at t=105 has value 110
+	series := []Series{
+		{Metric: map[string]string{"instance": "pod-1"}, Values: [][2]interface{}{
+			sample(100, 100), sample(105, 110), sample(110, 120),
+		}},
+	}
+
+	got := processCounterSeries(series)
+	if len(got) != 2 {
+		t.Fatalf("expected 2 observations, got %d: %+v", len(got), got)
+	}
+	// t=105: delta 10, t=110: delta 10
+	if got[0].Value != 10 || got[1].Value != 10 {
+		t.Errorf("expected deltas 10, 10, got %v, %v", got[0].Value, got[1].Value)
+	}
+}
+
+// TestCounterFirstValidTimestampFirstOccurrenceBaseline: when the first valid
+// timestamp occurs twice with conflicting values, only the first occurrence
+// establishes the baseline; the duplicate contributes nothing to deltas.
+func TestCounterFirstValidTimestampFirstOccurrenceBaseline(t *testing.T) {
+	// Series has t=100 twice: first occurrence (value 100) establishes baseline,
+	// second occurrence (value 150, conflicting) is skipped as duplicate.
+	// Then t=105 has value 110, delta = 110 - 100 = 10.
+	series := []Series{
+		{Metric: map[string]string{"instance": "pod-1"}, Values: [][2]interface{}{
+			sample(100, 100), sample(100, 150), sample(105, 110),
+		}},
+	}
+
+	got := processCounterSeries(series)
+	if len(got) != 1 {
+		t.Fatalf("expected 1 observation, got %d: %+v", len(got), got)
+	}
+	// t=105: delta = 110 - 100 = 10 (baseline from first t=100, duplicate skipped)
+	if got[0].Value != 10 {
+		t.Errorf("t=105: expected delta 10, got %v", got[0].Value)
+	}
+}

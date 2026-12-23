@@ -40,6 +40,17 @@ type Config struct {
 	//    a pointer to 0.0 means "explicitly disabled" (margin = 0, always assert).
 	ZScoreThreshold  float64
 	AbstentionMargin *float64
+
+	// Phase 4D.2.4.3 investigation tuning
+	//  - InvestigationDuration: fixed window [t_inject, t_inject+InvestigationDuration]
+	//    in which all incident samples are collected and the freshness barrier is monitored.
+	InvestigationDuration time.Duration
+	//  - BaselineDuration: how far back from t_inject the baseline window extends
+	//    ([t_inject - BaselineDuration, t_inject)). Frozen before simulator reset.
+	BaselineDuration time.Duration
+	//  - ScrapeInterval: configured scrape interval; used as the maximum permitted
+	//    gap between consecutive samples in the K=2 freshness barrier (default 2s).
+	ScrapeInterval time.Duration
 }
 
 // Load reads configuration from the environment, applying sensible defaults.
@@ -57,6 +68,10 @@ func Load() *Config {
 
 		ZScoreThreshold:  floatOr("Z_SCORE_THRESHOLD", 2.0),
 		AbstentionMargin: floatPtrOr("ABSTENTION_MARGIN", 0.10),
+
+		InvestigationDuration: durationOr("INVESTIGATION_DURATION", 10*time.Minute),
+		BaselineDuration:      durationOr("BASELINE_DURATION", 10*time.Minute),
+		ScrapeInterval:        durationOr("SCRAPE_INTERVAL", 2*time.Second),
 	}
 }
 

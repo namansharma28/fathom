@@ -469,3 +469,40 @@ func TestCollectHistogramInvalidSumHandling(t *testing.T) {
 		}
 	})
 }
+
+// ---------------------------------------------------------------------
+// Duplicate timestamp tests for seriesWindowDeltaChecked
+// ---------------------------------------------------------------------
+
+// TestSeriesWindowDeltaDuplicateTimestampFirstOccurrenceBaseline: when the
+// first valid timestamp occurs twice with conflicting values, only the first
+// occurrence establishes the baseline; the duplicate contributes nothing.
+func TestSeriesWindowDeltaDuplicateTimestampFirstOccurrenceBaseline(t *testing.T) {
+	// t=100 appears twice: first occurrence (value 100) establishes baseline,
+	// second occurrence (value 150) is skipped as duplicate.
+	// Then t=105 has value 110, delta = 110 - 100 = 10.
+	s := Series{Values: [][2]interface{}{
+		sample(100, 100), sample(100, 150), sample(105, 110),
+	}}
+	if got := seriesWindowDelta(s); got != 10 {
+		t.Errorf("want 10, got %v", got)
+	}
+}
+
+// TestSeriesWindowDeltaCheckedMultipleDuplicates: duplicate timestamps within
+// a series are skipped, only the first occurrence at each timestamp counts.
+func TestSeriesWindowDeltaCheckedMultipleDuplicates(t *testing.T) {
+	// Sequence: t=100 (val 100), t=105 (val 110), t=105 (dup, skip), t=110 (val 120)
+	// Expected: delta at t=105 = 110-100 = 10, delta at t=110 = 120-110 = 10
+	// Total = 20, steps = 2
+	s := Series{Values: [][2]interface{}{
+		sample(100, 100), sample(105, 110), sample(105, 120), sample(110, 120),
+	}}
+	got, ok := seriesWindowDeltaChecked(s)
+	if !ok {
+		t.Fatalf("expected ok=true, got ok=false")
+	}
+	if got != 20 {
+		t.Errorf("want 20, got %v", got)
+	}
+}

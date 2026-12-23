@@ -18,6 +18,19 @@ import (
 // Series is re-exported for the httptest fixtures below.
 type Series = collector.Series
 
+func testGate() GateConfig {
+	return GateConfig{AnomalyThreshold: 50.0}
+}
+
+func testTelemetryOpts(keys ...collector.SignalKey) collector.TelemetryOptions {
+	return collector.TelemetryOptions{
+		InvestigationDuration: 100 * time.Second,
+		BaselineDuration:      100 * time.Second,
+		ScrapeInterval:        5 * time.Second,
+		Keys:                  keys,
+	}
+}
+
 // ---------------------------------------------------------------------
 // ComputeHistogramStats
 // ---------------------------------------------------------------------
@@ -733,7 +746,10 @@ func TestInvestigateHistogramPathOverHTTP(t *testing.T) {
 	srv := histInvestigateAPI(t, ttft, tpot)
 	defer srv.Close()
 
-	inv := NewInvestigator(collector.NewPromClient(srv.URL), GateConfig{AnomalyThreshold: 50.0})
+	inv, err := NewInvestigator(collector.NewPromClient(srv.URL), testGate(), testTelemetryOpts())
+	if err != nil {
+		t.Fatalf("NewInvestigator: %v", err)
+	}
 	start := time.Unix(200, 0).UTC()
 	end := time.Unix(300, 0).UTC()
 
@@ -831,9 +847,12 @@ func modelAmbiguityAPI(t *testing.T, models []string) *httptest.Server {
 // than averaging unrelated models together.
 func TestInvestigateNoSelectedModelMultipleAvailable(t *testing.T) {
 	srv := modelAmbiguityAPI(t, []string{"llama-3-70b", "mistral-8x7b"})
-	inv := NewInvestigator(collector.NewPromClient(srv.URL), GateConfig{AnomalyThreshold: 50.0})
+	inv, err := NewInvestigator(collector.NewPromClient(srv.URL), testGate(), testTelemetryOpts())
+	if err != nil {
+		t.Fatalf("NewInvestigator: %v", err)
+	}
 
-	_, err := inv.Investigate(context.Background(), Request{
+	_, err = inv.Investigate(context.Background(), Request{
 		ServiceName: "vllm",
 		StartTime:   time.Unix(200, 0).UTC(),
 		EndTime:     time.Unix(300, 0).UTC(),
@@ -856,12 +875,15 @@ func TestInvestigateSelectedModelProceeds(t *testing.T) {
 	srv := modelAmbiguityAPI(t, []string{"llama-3-70b", "mistral-8x7b"})
 	c := collector.NewPromClient(srv.URL)
 	c.SetModelSelector("llama-3-70b")
-	inv := NewInvestigator(c, GateConfig{AnomalyThreshold: 50.0})
+	inv, err := NewInvestigator(c, testGate(), testTelemetryOpts())
+	if err != nil {
+		t.Fatalf("NewInvestigator: %v", err)
+	}
 
 	// No range data is served, so the investigation should reach the
 	// "no incident-window telemetry available" error — proving the model
 	// guard did NOT fire (it would have returned ErrModelAmbiguity instead).
-	_, err := inv.Investigate(context.Background(), Request{
+	_, err = inv.Investigate(context.Background(), Request{
 		ServiceName: "vllm",
 		StartTime:   time.Unix(200, 0).UTC(),
 		EndTime:     time.Unix(300, 0).UTC(),
@@ -901,7 +923,11 @@ func TestInvestigateHistogramFallbackOverHTTP(t *testing.T) {
 			if incident {
 				series = gaugeSeries(1.2, 2.0, 2.8) // mean 2.0, p95 2.72
 			} else {
-				series = gaugeSeries(0.8, 1.0, 1.2) // mean 1.0, p95 1.18
+				// Half-open baseline [t_inject-100s, t_inject): samples at
+				// t=100, 150 qualify; the t=200 sample sits exactly at
+				// t_inject and belongs to the incident window, so baseline
+				// p95 is over {0.8, 1.0} = 0.99.
+				series = gaugeSeries(0.8, 1.0, 1.2) // p95 over [100,200): 0.99
 			}
 		case "vllm:request_time_per_output_token_seconds_p95":
 			series = gaugeSeries(0.04, 0.04, 0.04)
@@ -918,7 +944,10 @@ func TestInvestigateHistogramFallbackOverHTTP(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	inv := NewInvestigator(collector.NewPromClient(srv.URL), GateConfig{AnomalyThreshold: 50.0})
+	inv, err := NewInvestigator(collector.NewPromClient(srv.URL), testGate(), testTelemetryOpts())
+	if err != nil {
+		t.Fatalf("NewInvestigator: %v", err)
+	}
 	start := time.Unix(200, 0).UTC()
 	end := time.Unix(300, 0).UTC()
 
@@ -941,8 +970,11 @@ func TestInvestigateHistogramFallbackOverHTTP(t *testing.T) {
 	if ttftDelta.StatSource != "pre_aggregated_gauge" {
 		t.Errorf("StatSource: want pre_aggregated_gauge, got %q", ttftDelta.StatSource)
 	}
-	if math.Abs(ttftDelta.BaselineP95-1.18) > 1e-9 {
-		t.Errorf("baseline p95: want 1.18, got %v", ttftDelta.BaselineP95)
+	// Baseline is a half-open window [100s, 200s): only the t=100 and t=150
+	// samples ({0.8, 1.0}) qualify; the t=200 sample sits exactly at
+	// t_inject and belongs to the incident window. p95({0.8,1.0}) = 0.99.
+	if math.Abs(ttftDelta.BaselineP95-0.99) > 1e-9 {
+		t.Errorf("baseline p95: want 0.99, got %v", ttftDelta.BaselineP95)
 	}
 	if math.Abs(ttftDelta.IncidentP95-2.72) > 1e-9 {
 		t.Errorf("incident p95: want 2.72, got %v", ttftDelta.IncidentP95)
@@ -1005,7 +1037,10 @@ func TestInvestigatePairedFallback(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	inv := NewInvestigator(collector.NewPromClient(srv.URL), GateConfig{AnomalyThreshold: 50.0})
+	inv, err := NewInvestigator(collector.NewPromClient(srv.URL), testGate(), testTelemetryOpts())
+	if err != nil {
+		t.Fatalf("NewInvestigator: %v", err)
+	}
 	res, err := inv.Investigate(context.Background(), Request{
 		ServiceName: "vllm",
 		StartTime:   time.Unix(200, 0).UTC(),
@@ -1099,7 +1134,10 @@ func TestInvestigateSimulatedWorkloadSignalsEndToEnd(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	inv := NewInvestigator(collector.NewPromClient(srv.URL), GateConfig{AnomalyThreshold: 50.0})
+	inv, err := NewInvestigator(collector.NewPromClient(srv.URL), testGate(), testTelemetryOpts())
+	if err != nil {
+		t.Fatalf("NewInvestigator: %v", err)
+	}
 	res, err := inv.Investigate(context.Background(), Request{
 		ServiceName: "vllm",
 		StartTime:   time.Unix(200, 0).UTC(),
@@ -1225,7 +1263,10 @@ func TestInvestigateAbsentSimulatedSignalsNoFabrication(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	inv := NewInvestigator(collector.NewPromClient(srv.URL), GateConfig{AnomalyThreshold: 50.0})
+	inv, err := NewInvestigator(collector.NewPromClient(srv.URL), testGate(), testTelemetryOpts())
+	if err != nil {
+		t.Fatalf("NewInvestigator: %v", err)
+	}
 	res, err := inv.Investigate(context.Background(), Request{
 		ServiceName: "vllm",
 		StartTime:   time.Unix(200, 0).UTC(),
@@ -1321,7 +1362,10 @@ func TestInvestigatePairedFallbackInvalidSum(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	inv := NewInvestigator(collector.NewPromClient(srv.URL), GateConfig{AnomalyThreshold: 50.0})
+	inv, err := NewInvestigator(collector.NewPromClient(srv.URL), testGate(), testTelemetryOpts())
+	if err != nil {
+		t.Fatalf("NewInvestigator: %v", err)
+	}
 	res, err := inv.Investigate(context.Background(), Request{
 		ServiceName: "vllm",
 		StartTime:   time.Unix(200, 0).UTC(),
@@ -1350,5 +1394,245 @@ func TestInvestigatePairedFallbackInvalidSum(t *testing.T) {
 	if ws[0].HistogramSource || ws[1].HistogramSource {
 		t.Errorf("HistogramSource should be false for both due to paired fallback, got %v/%v",
 			ws[0].HistogramSource, ws[1].HistogramSource)
+	}
+}
+
+// ---------------------------------------------------------------------
+// Task 2: Full mandatory-set integration tests
+// ---------------------------------------------------------------------
+
+// TestInvestigateMandatoryKeyMissingK2FreshnessTimeout exercises the freshness-timeout
+// path: one mandatory key (KVCacheUsage) provides only a single qualifying timestamp
+// across both windows, so the K=2 barrier cannot be satisfied and Evaluate() must
+// NOT be called. The result carries InsufficientEvidenceReason="freshness_timeout",
+// an empty status, empty Deltas, and a TelemetryErrorFreshnessTimeout entry.
+func TestInvestigateMandatoryKeyMissingK2FreshnessTimeout(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/query_range", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("query")
+		startF, _ := strconv.ParseFloat(r.URL.Query().Get("start"), 64)
+		winStart := int64(startF)
+
+		gaugeSeries := func(vals ...float64) []collector.Series {
+			pairs := make([][2]interface{}, len(vals))
+			for i, v := range vals {
+				pairs[i] = [2]interface{}{float64(winStart) + float64(i)*50, fmt.Sprintf("%g", v)}
+			}
+			return []collector.Series{{Metric: map[string]string{}, Values: pairs}}
+		}
+
+		var series []collector.Series
+		switch q {
+		case "vllm:time_to_first_token_seconds_p95":
+			series = gaugeSeries(1.0, 1.2, 2.0) // OK
+		case "vllm:request_time_per_output_token_seconds_p95":
+			series = gaugeSeries(0.04, 0.05, 0.05) // OK
+		case "vllm:num_requests_waiting":
+			series = gaugeSeries(10.0, 15.0, 20.0) // OK
+		case "vllm:num_requests_running":
+			series = gaugeSeries(5.0, 6.0, 7.0) // OK
+		case "vllm:kv_cache_usage_perc":
+			// Only ONE qualifying sample per window → K=2 NOT satisfied for this mandatory key!
+			if winStart >= 200 {
+				series = gaugeSeries(55.0) // single sample in incident
+			} else {
+				series = gaugeSeries(40.0) // single sample in baseline
+			}
+		case "vllm:request_success_total":
+			series = gaugeSeries(100.0, 110.0, 120.0) // OK
+		default:
+			// Any other query (e.g. histograms) → no data
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"status": "success",
+			"data": map[string]interface{}{
+				"resultType": "matrix",
+				"result":     series,
+			},
+		})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// Construct telemetry options with ALL six mandatory keys.
+	opts := collector.TelemetryOptions{
+		MandatoryKeys: []collector.SignalKey{
+			collector.SignalTTFTP95, collector.SignalTPOTP95,
+			collector.SignalQueueDepth, collector.SignalRunningReqs,
+			collector.SignalKVCacheUsage, collector.SignalCompletedReqs,
+		},
+		OptionalKeys:          nil,
+		Keys:                  nil, // nil Keys → Investigate uses defaults below
+		InvestigationDuration: 100 * time.Second,
+		BaselineDuration:      100 * time.Second,
+		ScrapeInterval:        50 * time.Second,
+	}
+
+	inv, err := NewInvestigator(collector.NewPromClient(srv.URL), testGate(), opts)
+	if err != nil {
+		t.Fatalf("NewInvestigator: %v", err)
+	}
+
+	res, err := inv.Investigate(context.Background(), Request{
+		ServiceName: "vllm", StartTime: time.Unix(200, 0).UTC(), EndTime: time.Unix(300, 0).UTC(),
+	})
+	if err != nil {
+		t.Fatalf("Investigate: %v", err)
+	}
+
+	// Freshness timeout → no deltas produced.
+	if len(res.Deltas) != 0 {
+		t.Errorf("expected 0 deltas on freshness timeout, got %d", len(res.Deltas))
+	}
+
+	// Diagnosis.Status should be empty (not NO_INCIDENT, not INCIDENT_DETERMINED).
+	if res.Diagnosis.Status != "" {
+		t.Errorf("Diagnosis.Status on freshness timeout: want empty, got %q", res.Diagnosis.Status)
+	}
+
+	// Diagnosis.InsufficientEvidenceReason must indicate freshness timeout.
+	if res.Diagnosis.InsufficientEvidenceReason != "freshness_timeout" {
+		t.Errorf("InsufficientEvidenceReason: want freshness_timeout, got %q", res.Diagnosis.InsufficientEvidenceReason)
+	}
+
+	// TelemetryErrors must contain a freshness timeout entry.
+	var foundTimeout bool
+	for _, te := range res.TelemetryErrors {
+		if te.Kind == collector.TelemetryErrorFreshnessTimeout {
+			foundTimeout = true
+			break
+		}
+	}
+	if !foundTimeout {
+		t.Error("TelemetryErrors missing TelemetryErrorFreshnessTimeout")
+	}
+
+	// WindowStats should still be built from whatever partial data we had.
+	if res.WindowStats == nil {
+		t.Fatal("WindowStats should not be nil even on freshness timeout")
+	}
+}
+
+// TestInvestigateAllMandatoryKeysPassNormalDiagnosis verifies the happy path when
+// all six mandatory keys provide ≥2 qualifying timestamps each, the freshness
+// barrier completes, and evaluation reaches a final diagnosis status.
+func TestInvestigateAllMandatoryKeysPassNormalDiagnosis(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/query_range", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("query")
+		startF, _ := strconv.ParseFloat(r.URL.Query().Get("start"), 64)
+
+		gaugeSeries := func(vals ...float64) []collector.Series {
+			pairs := make([][2]interface{}, len(vals))
+			for i, v := range vals {
+				pairs[i] = [2]interface{}{startF + float64(i)*25, fmt.Sprintf("%g", v)}
+			}
+			return []collector.Series{{Metric: map[string]string{}, Values: pairs}}
+		}
+
+		var series []collector.Series
+		switch q {
+		case "vllm:time_to_first_token_seconds_p95":
+			series = gaugeSeries(1.0, 1.5, 2.0, 2.5) // 4 samples at {100,125,150,175|200,225,250,275}
+		case "vllm:request_time_per_output_token_seconds_p95":
+			series = gaugeSeries(0.04, 0.05, 0.05, 0.06)
+		case "vllm:num_requests_waiting":
+			series = gaugeSeries(10.0, 15.0, 20.0, 25.0)
+		case "vllm:num_requests_running":
+			series = gaugeSeries(5.0, 6.0, 7.0, 8.0)
+		case "vllm:kv_cache_usage_perc":
+			series = gaugeSeries(40.0, 50.0, 55.0, 60.0)
+		case "vllm:request_success_total":
+			series = gaugeSeries(100.0, 110.0, 120.0, 130.0)
+		default:
+			// No data for unknown queries (e.g. histogram queries)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"status": "success",
+			"data": map[string]interface{}{
+				"resultType": "matrix",
+				"result":     series,
+			},
+		})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	opts := collector.TelemetryOptions{
+		MandatoryKeys: []collector.SignalKey{
+			collector.SignalTTFTP95, collector.SignalTPOTP95,
+			collector.SignalQueueDepth, collector.SignalRunningReqs,
+			collector.SignalKVCacheUsage, collector.SignalCompletedReqs,
+		},
+		OptionalKeys:          nil,
+		Keys:                  nil,
+		InvestigationDuration: 100 * time.Second,
+		BaselineDuration:      100 * time.Second,
+		ScrapeInterval:        50 * time.Second,
+	}
+
+	inv, err := NewInvestigator(collector.NewPromClient(srv.URL), testGate(), opts)
+	if err != nil {
+		t.Fatalf("NewInvestigator: %v", err)
+	}
+
+	res, err := inv.Investigate(context.Background(), Request{
+		ServiceName: "vllm", StartTime: time.Unix(200, 0).UTC(), EndTime: time.Unix(300, 0).UTC(),
+	})
+	if err != nil {
+		t.Fatalf("Investigate: %v", err)
+	}
+
+	// All mandatory keys satisfied → deltas produced.
+	if len(res.Deltas) == 0 {
+		t.Fatal("expected non-empty deltas when barrier succeeds")
+	}
+
+	// Evaluation must have run → Diagnosis.Status must be one of the defined diagnosis statuses.
+	switch res.Diagnosis.Status {
+	case "NO_INCIDENT", "INCIDENT_DETERMINED", "INCIDENT_UNDETERMINED":
+		// OK — valid diagnosis statuses
+	default:
+		t.Errorf("unexpected Diagnosis.Status: %q", res.Diagnosis.Status)
+	}
+
+	// Diagnosis.InsufficientEvidenceReason must be empty when evaluation completed.
+	if res.Diagnosis.InsufficientEvidenceReason != "" {
+		t.Errorf("expected empty InsufficientEvidenceReason, got %q", res.Diagnosis.InsufficientEvidenceReason)
+	}
+
+	// TelemetryErrors should NOT contain freshness timeout.
+	for _, te := range res.TelemetryErrors {
+		if te.Kind == collector.TelemetryErrorFreshnessTimeout {
+			t.Error("TelemetryErrors must not contain freshness timeout when barrier succeeded")
+		}
+	}
+
+	// Verify window stats present for at least one key.
+	if len(res.WindowStats) == 0 {
+		t.Error("WindowStats should be populated after barrier success")
+	}
+
+	// All 6 expected mandatory-key deltas should be present.
+	expectedKeys := []collector.SignalKey{
+		collector.SignalTTFTP95, collector.SignalTPOTP95,
+		collector.SignalQueueDepth, collector.SignalRunningReqs,
+		collector.SignalKVCacheUsage, collector.SignalCompletedReqs,
+	}
+	for _, ek := range expectedKeys {
+		found := false
+		for i := range res.Deltas {
+			if res.Deltas[i].Key == ek {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("missing delta for mandatory key %s", ek)
+		}
 	}
 }

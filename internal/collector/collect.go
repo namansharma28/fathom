@@ -87,6 +87,7 @@ func processCounterSeries(seriesList []Series) []Observation {
 			// Guard against duplicate timestamps within one series (Prometheus
 			// should never emit these, but double-counted deltas or a phantom
 			// reset would otherwise corrupt per-step aggregation).
+			// Use -1 as initial sentinel so first valid timestamp is always accepted.
 			if tsSec == prevTs {
 				continue
 			}
@@ -104,6 +105,7 @@ func processCounterSeries(seriesList []Series) []Observation {
 				// First sample of this series in the window:
 				// Do not emit currVal as a delta! Treat as initial baseline for this series.
 				prevVal = currVal
+				prevTs = tsSec // establish baseline timestamp for this series
 				hasPrev = true
 				continue
 			}
@@ -145,6 +147,8 @@ func processCounterSeries(seriesList []Series) []Observation {
 }
 
 // processGaugeSeries averages gauge values across active series at each timestamp.
+// Uses per-series timestamp tracking to ignore duplicate timestamps within a
+// series, taking the first valid occurrence at each timestamp.
 //
 // Limitations: Averaging pre-aggregated gauge metrics across pods approximates
 // cluster state; extreme outlier pods may be diluted in cluster averages.
@@ -160,12 +164,21 @@ func processGaugeSeries(seriesList []Series) []Observation {
 	tsMap := make(map[int64]*gaugeAcc)
 
 	for _, s := range seriesList {
+		// Track seen timestamps per series to ignore duplicates within each series
+		seenInSeries := make(map[int64]bool)
+
 		for _, valPair := range s.Values {
 			tsFloat, ok := valPair[0].(float64)
 			if !ok {
 				continue
 			}
 			tsSec := int64(tsFloat)
+
+			// Guard against duplicate timestamps within one series.
+			// Only the first occurrence at each timestamp is counted.
+			if seenInSeries[tsSec] {
+				continue
+			}
 
 			valStr, ok := valPair[1].(string)
 			if !ok {
@@ -178,6 +191,9 @@ func processGaugeSeries(seriesList []Series) []Observation {
 			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
 				continue
 			}
+
+			// Mark this timestamp as seen within this series
+			seenInSeries[tsSec] = true
 
 			acc, ok := tsMap[tsSec]
 			if !ok {
